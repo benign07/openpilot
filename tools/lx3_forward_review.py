@@ -200,8 +200,14 @@ def forward_review(streams, at):
     if type(model_time) != int or not 0 <= t-model_time <= 50_000_000:
       continue
     model, plan = at('modelV2', model_time), at('longitudinalPlan', t)
-    vision = ((model or {}).get('forward_preview') or {}).get('lead') or {}
-    if (not model or model['t'] != model_time or model_time == prev_prediction_ns or t-start < 500_000_000
+    recorded = row.get('source_model_lead') or {}
+    if model and model['t'] == model_time:
+      vision = (model.get('forward_preview') or {}).get('lead') or {}
+    elif recorded.get('model_mono_ns') == model_time:
+      vision = recorded.get('lead') or {}
+    else:
+      continue
+    if (model_time == prev_prediction_ns or t-start < 500_000_000
         or not plan or not finite(plan.get('aTarget')) or speed < 80/3.6 or plan['aTarget'] <= .1
         or plan.get('fcw') is not False or plan.get('shouldStop') is not False or not finite(lead.get('aLeadK'), lead.get('vRel'),
              lead.get('modelProb'), lead.get('yRel'), *(vision.get(k) for k in ('prob','x0','y0','v0','travel_2s_m')))):
@@ -210,7 +216,7 @@ def forward_review(streams, at):
         or abs(vision['x0'] - 1.52 - gap) > 3. or abs(vision['y0'] + lead['yRel']) > 1.
         or abs(vision['v0'] - lead['vLead']) > 3. or vision['travel_2s_m'] < 0):
       continue
-    prev_prediction_ns = model['t']
+    prev_prediction_ns = model_time
     constant = 2.*lead['vLead']
     predicted = vision['travel_2s_m']
     counts['matched_approach_samples'] += 1

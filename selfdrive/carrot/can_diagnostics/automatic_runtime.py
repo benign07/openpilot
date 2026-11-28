@@ -276,6 +276,19 @@ def lateral_geometry_summary(model):
           'scope': 'model_frame_y_right_positive_not_ground_truth_or_free_space'}
 
 
+def predicted_lead(model):
+  """Only the five lead scalars used in the PC comparison."""
+  leads = getattr(model, 'leadsV3', ())
+  if leads:
+    lead = leads[0]
+    if (len(lead.t) == len(lead.x) == 6 and len(lead.y) and len(lead.v) and
+        lead.t[0] == 0 and abs(lead.t[1] - 2.) < .001 and lead.probTime == 0):
+      values = (lead.prob, lead.x[0], lead.y[0], lead.v[0], lead.x[1] - lead.x[0])
+      if all(math.isfinite(v) for v in values) and values[-1] >= 0:
+        return dict(zip(('prob', 'x0', 'y0', 'v0', 'travel_2s_m'), values))
+  return None
+
+
 def forward_preview_inputs(model):
   """Compact observations for PC replay. Model x is in the device frame at prediction time."""
   observation = {}
@@ -287,15 +300,19 @@ def forward_preview_inputs(model):
       accel.sort()
       # Linear p97 of 33 model points, as used by sunnypilot's vision controller.
       observation['curve_p97_mps2'] = accel[31] + .04 * (accel[32] - accel[31])
-  leads = getattr(model, 'leadsV3', ())
-  if leads:
-    lead = leads[0]
-    if (len(lead.t) == len(lead.x) == 6 and len(lead.y) and len(lead.v) and
-        lead.t[0] == 0 and abs(lead.t[1] - 2.) < .001 and lead.probTime == 0):
-      values = (lead.prob, lead.x[0], lead.y[0], lead.v[0], lead.x[1] - lead.x[0])
-      if all(math.isfinite(v) for v in values) and values[-1] >= 0:
-        observation['lead'] = dict(zip(('prob', 'x0', 'y0', 'v0', 'travel_2s_m'), values))
+  lead = predicted_lead(model)
+  if lead is not None:
+    observation['lead'] = lead
   return observation
+
+
+def radar_source_lead(recent_leads, source_ns, radar_ns):
+  if type(source_ns) != int or source_ns <= 0 or not 0 <= radar_ns-source_ns <= 50_000_000:
+    return None
+  for stamp, lead in reversed(recent_leads):
+    if stamp == source_ns:
+      return {'model_mono_ns':stamp,'lead':lead} if lead is not None else None
+  return None
 
 
 def selected_tx_identity(frame):
@@ -491,6 +508,8 @@ class AutomaticController:
     thermal_emitted = False
     thermal_started_at_first_sample = None
     services = {}
+    recent_leads = deque(maxlen=3)
+    lead_context = None
     while not self.shutdown.is_set():
       sm.update(0)
       now = time.monotonic()
@@ -532,6 +551,15 @@ class AutomaticController:
           if self.recorder.state == 'recording':
             self.recorder.event('recording_retention', now, **metadata['recording_retention'])
         last_storage = now
+      context = (current_route, metadata.get('car_fingerprint'))
+      if context != lead_context:
+        recent_leads.clear()
+        lead_context = context
+      lx3 = context[1] == 'HYUNDAI_PALISADE_LX3_HEV'
+      if lx3 and sm.updated['modelV2']:
+        stamp = int(sm.logMonoTime['modelV2'])
+        lead = predicted_lead(sm['modelV2']) if sm.valid['modelV2'] and sm.alive['modelV2'] else None
+        recent_leads.append((stamp,lead))
       if now - last_context >= (.05 if self.recorder.trace_active(now) else .2):
         # Read only required fields at the recorded rate. Full carState/deviceState
         # conversion on every CAN drain needlessly copies unrelated payloads.
@@ -542,8 +570,14 @@ class AutomaticController:
                             'data': selected_fields(sm[name], fields)}
           if name == 'modelV2':
             services[name]['data']['lateral_geometry'] = lateral_geometry_summary(sm[name])
-            if metadata.get('car_fingerprint') == 'HYUNDAI_PALISADE_LX3_HEV' and sm.valid[name] and sm.alive[name]:
+            if lx3 and sm.valid[name] and sm.alive[name]:
               services[name]['data']['forward_preview'] = forward_preview_inputs(sm[name])
+          elif name == 'radarState' and lx3 and sm.valid[name] and sm.alive[name]:
+            data = services[name]['data']
+            if data.get('mdMonoTime') != sm.logMonoTime['modelV2']:
+              source_lead = radar_source_lead(recent_leads,data.get('mdMonoTime'),int(sm.logMonoTime[name]))
+              if source_lead is not None:
+                data['source_model_lead'] = source_lead
         last_context = now
       with self.lock:
         self.recorder.update(services, now)

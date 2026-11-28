@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-from selfdrive.carrot.can_diagnostics.automatic_runtime import forward_preview_inputs
+from selfdrive.carrot.can_diagnostics.automatic_runtime import forward_preview_inputs, radar_source_lead
 from selfdrive.modeld.constants import ModelConstants
 from tools.lx3_drive_quality import collect, evaluate_route
 from tools.lx3_forward_review import LX3, curve_phase, fault_window
@@ -108,6 +108,15 @@ def test_curve_distinct_phase_edges():
     assert phase == expected
 
 
+def test_cached_lead_requires_exact_radar_source_and_recent_envelope():
+  recent = [(NOW-50_000_000,{'x0':20.}), (NOW,None), (NOW+50_000_000,{'x0':21.})]
+  assert radar_source_lead(recent,NOW-50_000_000,NOW) == dict(model_mono_ns=NOW-50_000_000,lead={'x0':20.})
+  assert radar_source_lead(recent,NOW,NOW+1) is None
+  assert radar_source_lead(recent,NOW-50_000_000,NOW+1) is None
+  assert radar_source_lead(recent,NOW+50_000_000,NOW) is None
+  assert radar_source_lead(recent,NOW-5,NOW) is None
+
+
 def route_rows(fault=None):
   from collections import defaultdict
   ss = defaultdict(list)
@@ -131,6 +140,10 @@ def route_rows(fault=None):
     if fault == 'vision_only': radar['radar'] = False
     if fault == 'fcw': ss['longitudinalPlan'][-1]['fcw'] = True
     if fault == 'old_forecast': ss['radarState'][-1]['mdMonoTime'] -= 100_000_000
+    if fault in ('sampled_source','mismatched_source'):
+      ss['radarState'][-1]['mdMonoTime'] = t-10_000_000
+      ref = t if fault == 'mismatched_source' else t-10_000_000
+      ss['radarState'][-1]['source_model_lead'] = dict(model_mono_ns=ref,lead=vision)
     if fault == 'wrong_lane': vision['y0'] = 3.
     if fault == 'low_speed': ss['carState'][-1]['vEgo'] = 15.
     if fault == 'drop_brake_field': del ss['carState'][-1]['brakePressed']
@@ -140,15 +153,16 @@ def route_rows(fault=None):
   return ss
 
 
-def test_same_radar_track_has_exact_two_second_observed_displacement():
-  result = evaluate_route('route',route_rows(),[])['forward_review']
+@pytest.mark.parametrize('source',[None,'sampled_source'])
+def test_same_radar_track_has_exact_two_second_observed_displacement(source):
+  result = evaluate_route('route',route_rows(source),[])['forward_review']
   assert (result['shadow_coast_samples'], result['paired_2s_samples'], result['censored_2s_samples']) == (36,16,20)
   assert result['model_travel_mae_m'] == pytest.approx(0., abs=1e-9)
   assert result['constant_speed_travel_mae_m'] == pytest.approx(2.)
 
 
 @pytest.mark.parametrize('fault', ['change_track','range_jump','vision_only','fcw','old_forecast','wrong_lane','low_speed','drop_brake_field',
-                                   'missing_radar_health','missing_forecast','gaps'])
+                                   'missing_radar_health','missing_forecast','mismatched_source','gaps'])
 def test_incomplete_radar_observations_are_not_scored(fault):
   result = evaluate_route('r',route_rows(fault),[])['forward_review']
   assert result['paired_2s_samples'] == 0 and result['model_travel_mae_m'] is None
