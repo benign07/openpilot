@@ -22,6 +22,9 @@ import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from selfdrive.carrot.can_diagnostics.automatic_runtime import forward_preview_inputs
+from tools.lx3_forward_review import LX3, driving_sample, fault_window, finite, forward_review
+
 KEY = 'lx3_longitudinal_evidence'
 
 
@@ -99,6 +102,9 @@ def collect(inputs, schema_dir, recent_chunks=0):
   streams = defaultdict(lambda:defaultdict(list))
   frames, videos, indexes, offsets, hashes, errors = [], {}, defaultdict(list), {}, {}, []
   route_boots, encoder_offsets = defaultdict(set), defaultdict(set)
+  fingerprints, fault_windows = defaultdict(set), defaultdict(dict)
+  devices, native_boots = defaultdict(set), defaultdict(set)
+  damaged_routes = set()
   paths = sorted({p for root in inputs for p in root.rglob('*') if p.is_file()})
   chunks=[p for p in paths if p.name.endswith('.jsonl.gz')]
   selected=set(sorted(chunks,key=lambda p:p.stat().st_mtime_ns,reverse=True)[:recent_chunks]) if recent_chunks else set(chunks)
@@ -118,14 +124,24 @@ def collect(inputs, schema_dir, recent_chunks=0):
           raise ValueError('missing header')
         header = rows[0]
         route = header.get('route')
-        if route:
-          route_boots[route].add(header.get('boot_id'))
         hashes[str(path)] = sha(path)
         # Legacy collectors could leave one route's header over the next
         # route's rows. Unstamped legacy records remain readable, but an
         # explicit conflict invalidates attribution of the entire chunk.
         if any('route' in row and row['route'] != route for row in rows[1:]):
           raise ValueError('mixed route stamps: chunk attribution rejected')
+        if route:
+          route_boots[route].add(header.get('boot_id'))
+          if header.get('device_dongle_id'):
+            devices[route].add(header['device_dongle_id'])
+          if header.get('car_fingerprint'):
+            fingerprints[route].add(header['car_fingerprint'])
+          if header.get('priority_capsule') is True:
+            window = fault_window(header, rows[1:])
+            if window:
+              key = (window['boot_id'], window['trip_id'], window['t'])
+              if key not in fault_windows[route] or window['phase'] == 'final':
+                fault_windows[route][key] = window
         if route and isinstance(header.get('native_clock_offset_ns'),int):
           value=header['native_clock_offset_ns']
           previous=offsets.get(route,value)
@@ -169,7 +185,11 @@ def collect(inputs, schema_dir, recent_chunks=0):
               'native_eof':int(x['timestampEof']),'received_t':row['source_log_mono_ns'],'frameId':int(x['frameId']),'segmentId':int(x['segmentId'])})
           if row.get('kind') == 'sample' and route:
             for k,v in row.get('services',{}).items():
-              streams[route][k].append({'t':v.get('mono_ns',row['mono_ns']), 'valid':v.get('valid'), **v.get('data',{})})
+              stamp = v.get('mono_ns')
+              source_stamp = type(stamp) is int and stamp > 0
+              streams[route][k].append({'t':stamp if source_stamp else row['mono_ns'],
+                '_source_rank':1 if header.get('priority_capsule') else 2, 'source_stamp':source_stamp,
+                'valid':v.get('valid'), 'alive':v.get('alive'), **v.get('data',{})})
           if row.get('kind') == 'event' and route:
             streams[route]['events'].append({'t':row.get('mono_ns',0), **row})
       except (OSError,ValueError,KeyError,EOFError) as exc:
@@ -203,7 +223,17 @@ def collect(inputs, schema_dir, recent_chunks=0):
           raw = bz2.decompress(raw)
         for e in event_type.read_multiple_bytes(raw,traversal_limit_in_words=2**29):
           k,t = e.which(),int(e.logMonoTime)
-          row = {'t':t,'valid':bool(e.valid)}
+          row = {'t':t,'valid':bool(e.valid),'_source_rank':3,'source_stamp':True,'alive':None}
+          if k == 'initData':
+            if e.initData.dongleId:
+              devices[route].add(str(e.initData.dongleId))
+            if getattr(e.initData, 'bootlogId', None):
+              native_boots[route].add(str(e.initData.bootlogId))
+            continue
+          if k == 'carParams':
+            if e.valid and e.carParams.carFingerprint:
+              fingerprints[route].add(str(e.carParams.carFingerprint))
+            continue
           if k == 'carState':
             c=e.carState
             row.update({name:getattr(c,name) for name in ('vEgo','aEgo','brakePressed','gasPressed','steeringPressed','standstill','leftBlinker','rightBlinker','canValid','canTimeout')})
@@ -217,18 +247,23 @@ def collect(inputs, schema_dir, recent_chunks=0):
             c=e.carControl
             row.update(latActive=bool(c.latActive),longActive=bool(c.longActive),accel=float(c.actuators.accel))
           elif k == 'radarState':
-            row.update(leadOne=e.radarState.leadOne.to_dict(),leadTwo=e.radarState.leadTwo.to_dict())
+            radar = e.radarState
+            errors_reader = getattr(radar, 'radarErrors', None)
+            row.update(leadOne=radar.leadOne.to_dict(),leadTwo=radar.leadTwo.to_dict(),
+                       mdMonoTime=getattr(radar,'mdMonoTime',None),
+                       radarErrors=errors_reader.to_dict() if hasattr(errors_reader,'to_dict') else None)
           elif k == 'longitudinalPlan':
             p=e.longitudinalPlan
-            row.update(shouldStop=bool(p.shouldStop),aTarget=float(p.aTarget),source=str(p.longitudinalPlanSource))
+            row.update(shouldStop=bool(p.shouldStop),fcw=getattr(p,'fcw',None),aTarget=float(p.aTarget),source=str(p.longitudinalPlanSource))
           elif k == 'controlsState':
-            row.update(longControlState=str(e.controlsState.longControlState),forceDecel=bool(e.controlsState.forceDecel))
+            row.update(longControlState=str(e.controlsState.longControlState),forceDecel=bool(e.controlsState.forceDecel),
+                       curvature=getattr(e.controlsState,'curvature',None))
           elif k == 'selfdriveState':
             p=e.selfdriveState
             row.update(alertText1=str(p.alertText1),alertText2=str(p.alertText2),alertType=str(p.alertType))
           elif k == 'modelV2':
             p=e.modelV2
-            row.update(frameId=int(p.frameId),timestampEof=int(p.timestampEof))
+            row.update(frameId=int(p.frameId),timestampEof=int(p.timestampEof),forward_preview=forward_preview_inputs(p))
             center=None
             if len(p.laneLines)>=3 and len(p.laneLineProbs)>=3 and min(p.laneLineProbs[1],p.laneLineProbs[2])>=.8:
               left,right=p.laneLines[1],p.laneLines[2]
@@ -260,7 +295,8 @@ def collect(inputs, schema_dir, recent_chunks=0):
             continue
           streams[route][k].append(row)
         print(json.dumps({'parsed':path.parent.name}),flush=True)
-      except (OSError,ValueError,KeyError,RuntimeError) as exc:
+      except (OSError,ValueError,KeyError,RuntimeError,capnp.KjException,zstandard.ZstdError) as exc:
+        damaged_routes.add(route)
         errors.append({'path':str(path),'error':str(exc)[:180]})
   for route, values in encoder_offsets.items():
     if len(values)!=1 or next(iter(values))<0:
@@ -274,7 +310,19 @@ def collect(inputs, schema_dir, recent_chunks=0):
         errors.append({'route':route,'error':'single boot identity unavailable; video alignment rejected'})
   for route,ss in streams.items():
     for k,rows in ss.items():
-      ss[k]=sorted({r['t']:r for r in rows}.values(),key=lambda r:r['t'])
+      if k in ('events','lateralMargin'):
+        ss[k] = sorted({r['t']:r for r in rows}.values(),key=lambda r:r['t'])
+        continue
+      # A compact evidence frame and its full service message can share a stamp.
+      # Preserve complementary fields. Raw log envelopes are processed last.
+      by_stamp = {}
+      for row in sorted(rows, key=lambda r:r.get('_source_rank',0)):
+        by_stamp.setdefault(row['t'], {}).update(row)
+      ss[k]=sorted(by_stamp.values(),key=lambda r:r['t'])
+    ss['reviewIdentity'] = [{'t':0, 'fingerprints':sorted(fingerprints[route]),
+                             'source_damaged':route in damaged_routes,
+                             'identity_conflict':any(len(ids)>1 for ids in (route_boots[route],native_boots[route],devices[route]))}]
+    ss['faultWindows'] = sorted(fault_windows[route].values(),key=lambda r:r['t'])
   frames=sorted({(r['producer'],r['sequence']):r for r in frames}.values(),key=lambda r:(r.get('route') or '',r['mono_ns']))
   for row in frames:
     if isinstance(row.get('native_clock_offset_ns'),int) and row.get('route'):
@@ -289,12 +337,16 @@ def evaluate_route(route, ss, frames, native=False):
     i=bisect.bisect_right(times.get(k,[]),t)-1
     r=ss[k][i] if i>=0 else None
     return r if r and r.get('valid',True) and 0<=t-r['t']<=300_000_000 else None
+  def fresh(k, t):
+    row = at(k, t)
+    return row if (row and row.get('valid') is True and row.get('source_stamp') is True
+                   and row.get('alive') is not False and t-row['t'] <= 200_000_000) else None
   cs=ss.get('carState',[])
   events,jerks,headways,centers,plot=[],[],[],[],[]
   bins=defaultdict(list)
   for c in cs:
     cc=at('carControl',c['t'])
-    if c.get('canValid') and not c.get('canTimeout') and c.get('valid') and cc and cc.get('longActive') and not c.get('brakePressed') and not c.get('gasPressed'):
+    if c.get('valid') and driving_sample(c) and cc and cc.get('longActive') and finite(c.get('vEgo'), c.get('aEgo')):
       bins[c['t']//100_000_000].append(c)
   previous=None
   for key,rows in sorted(bins.items()):
@@ -324,7 +376,7 @@ def evaluate_route(route, ss, frames, native=False):
   starts=[];stopped=None;last_stop=None
   for c in cs:
     cc=at('carControl',c['t'])
-    if not (cc and cc.get('longActive') and c.get('canValid') and not c.get('gasPressed') and not c.get('brakePressed')):
+    if not (cc and cc.get('longActive') and c.get('valid') and driving_sample(c) and finite(c.get('vEgo'))):
       stopped=last_stop=None;continue
     if c['vEgo']<=.15:
       stopped=c['t'] if stopped is None else stopped;last_stop=c['t']
@@ -333,7 +385,7 @@ def evaluate_route(route, ss, frames, native=False):
         rd=at('radarState',c['t']);lead=(rd or {}).get('leadOne',{});track=lead.get('radarTrackId')
         leadrows=[r for r in ss.get('radarState',[]) if stopped<=r['t']<=c['t'] and r['leadOne'].get('status') and r['leadOne'].get('radarTrackId')==track]
         lt=next((r['t'] for r in leadrows if r['leadOne'].get('vLead',0)>.3),None)
-        end=next((r['t'] for r in cs if c['t']<=r['t']<=c['t']+8e9 and r['vEgo']>=10/3.6),None)
+        end=next((r['t'] for r in cs if c['t']<=r['t']<=c['t']+8e9 and finite(r.get('vEgo')) and r['vEgo']>=10/3.6),None)
         lo=lt if lt else c['t']
         window=[r for r in frames if lo-500_000_000<=r['mono_ns']<=(end if end else c['t']+3e9)]
         reasons=[]
@@ -382,7 +434,20 @@ def evaluate_route(route, ss, frames, native=False):
     if text!=last and any(text[:2]):
       events.append({'route':route,'t':r['t'],'kind':'오파 경고','value':' / '.join(x for x in text[:2] if x),'status':'host_alert_not_dashboard_camera'})
     last=text
-  return {'route':route,'metrics':{'jerk_abs_p95_mps3':percentile(jerks,.95),'headway_p10_s':percentile(headways,.1),
+  identity = next(iter(ss.get('reviewIdentity', [])), {})
+  identified = identity.get('fingerprints') == [LX3] and identity.get('identity_conflict') is False
+  if not identified:
+    preview = {'status':'unidentified_or_mixed_vehicle'}
+  elif identity.get('source_damaged'):
+    preview = {'status':'incomplete_source'}
+  else:
+    preview = forward_review(ss, fresh)
+  windows = ss.get('faultWindows', []) if identified else []
+  for window in windows:
+    events.append({'route':route,'t':window['t'],'kind':'순정 조향 경고 신호 주변 기록',
+                   'value':window['phase'],'status':'oem_field_observed','details':window})
+  return {'route':route,'forward_review':preview,'steering_fault_windows':windows,
+      'metrics':{'jerk_abs_p95_mps3':percentile(jerks,.95),'headway_p10_s':percentile(headways,.1),
       'model_center_abs_p95_m':percentile(centers,.95),'jerk_samples':len(jerks),'center_samples':len(centers)},
       'launches':starts,'events':sorted(events,key=lambda x:x['t']),'plot':plot,
       'lateral_margin':{'records':ss.get('lateralMargin',[]),
@@ -465,6 +530,11 @@ def render(result,out):
 const events=report.routes.flatMap(r=>r.events).sort((a,b)=>a.route.localeCompare(b.route)||a.t-b.t);
 document.getElementById('summary').textContent=report.routes.map(r=>`${r.route}: 재출발 ${r.launches.length}회, |jerk|95% ${r.metrics.jerk_abs_p95_mps3?.toFixed(2)??'미확인'}, 중앙편차 추정95% ${r.metrics.model_center_abs_p95_m?.toFixed(2)??'미확인'}m`).join(' / ');
 const box=document.getElementById('events');events.forEach((e,i)=>{const b=document.createElement('button');b.textContent=`${i+1}. ${e.kind} ${e.value??''} ${e.video?'▶':'영상 미연결'}`;b.onclick=()=>choose(i);box.append(b,document.createElement('br'))});
+for(const r of report.routes){const p=r.forward_review;if(!p||p.status)continue;
+ const lead=p.lead_model_samples?`타력주행 후보 ${p.shadow_coast_samples}개 표본 · 2초 뒤 같은 앞차 확인 ${p.paired_2s_samples}개`:'앞차 예측 원자료 없음';
+ const curve=p.curve_model_samples?`커브 진입 ${p.curve_phase_samples.entering??0}개 표본`:'커브 예측 원자료 없음';
+ const line=document.createElement('p');line.textContent=`${r.route} · ${curve} · ${lead} · 순정 경고 기록 ${r.steering_fault_windows.length}건`;
+ document.getElementById('summary').append(line);}
 function choose(i){selected=i;const e=events[i];document.getElementById('context').textContent=`${e.kind} / ${e.status} / ${e.value??''}${e.video?' / 영상 오차 '+e.video.match_error_ms.toFixed(1)+'ms':''}`;
 document.getElementById('details').textContent=e.details?JSON.stringify(e.details,null,2):'해당 항목의 추가 단계 기록 없음';
 if(e.video){if(video.getAttribute('src')!==e.video.file){video.src=e.video.file;video.onloadedmetadata=()=>video.currentTime=e.video.pts}else video.currentTime=e.video.pts}draw(e)}

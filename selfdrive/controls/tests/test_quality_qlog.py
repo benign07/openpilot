@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from tools.lx3_drive_quality import collect
+from tools.lx3_drive_quality import collect, evaluate_route
+from tools.lx3_forward_review import LX3
 from tools import sync_lx3_quality_media as media
 
 
@@ -61,6 +62,25 @@ def test_qlog_indexes_follow_directory_when_encoder_started_earlier(tmp_path):
 def test_changed_encoder_offset_rejects_matching_counts(tmp_path):
   _, _, _, indexes, _, _, errors = fixture(tmp_path, (5, 7))
   assert not indexes and any('offset changed' in row['error'] for row in errors)
+
+
+def test_truncated_native_log_never_scores_a_partial_forecast(tmp_path):
+  capnp = pytest.importorskip('capnp')
+  zstd = pytest.importorskip('zstandard')
+  capnp.remove_import_hook()
+  schema = Path(__file__).resolve().parents[3]/'cereal'
+  event = capnp.load(str(schema/'log.capnp'), imports=[str(schema)]).Event
+  fingerprint = event.new_message(valid=True,logMonoTime=100)
+  fingerprint.init('carParams').carFingerprint = LX3
+  state = event.new_message(valid=True,logMonoTime=100)
+  state.init('carState').vEgo = 25.
+  segment = tmp_path/'r--0'
+  segment.mkdir()
+  data = fingerprint.to_bytes() + state.to_bytes() + state.to_bytes()[:16]
+  (segment/'rlog.zst').write_bytes(zstd.ZstdCompressor().compress(data))
+  streams,_,_,_,_,_,errors = collect([tmp_path],schema)
+  assert len(errors) == 1
+  assert evaluate_route('r',streams['r'],[])['forward_review'] == {'status':'incomplete_source'}
 
 
 def test_multiple_boots_or_missing_boot_never_qualify_video(tmp_path):

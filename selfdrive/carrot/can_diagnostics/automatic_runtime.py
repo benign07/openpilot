@@ -29,7 +29,7 @@ FIELDS = {
   'modelV2': ('frameId', 'timestampEof', 'meta', 'laneLineProbs', 'laneLineStds'),
   'selfdriveState': ('enabled', 'active', 'state', 'alertText1', 'alertText2', 'alertType', 'alertSound', 'lx3LongRequest', 'lx3LongRefused', 'lx3RefuseAfterSequence'),
   'controlsState': ('longControlState', 'forceDecel', 'curvature', 'desiredCurvature'),
-  'radarState': ('leadOne', 'leadTwo', 'radarErrors', 'errors', 'leadsLeft', 'leadsRight', 'leadsCutIn'),
+  'radarState': ('leadOne', 'leadTwo', 'mdMonoTime', 'radarErrors', 'errors', 'leadsLeft', 'leadsRight', 'leadsCutIn'),
   'longitudinalPlan': ('hasLead', 'longitudinalPlanSource', 'fcw', 'shouldStop', 'speeds', 'accels',
                        'aTarget', 'vTargetNow', 'jTargetNow', 'modelMonoTime', 'cruiseTarget',
                        'jerks', 'tFollow', 'desiredDistance', 'myDrivingMode'),
@@ -276,6 +276,28 @@ def lateral_geometry_summary(model):
           'scope': 'model_frame_y_right_positive_not_ground_truth_or_free_space'}
 
 
+def forward_preview_inputs(model):
+  """Compact observations for PC replay. Model x is in the device frame at prediction time."""
+  observation = {}
+  yaw = getattr(getattr(model, 'orientationRate', None), 'z', ())
+  speed = getattr(getattr(model, 'velocity', None), 'x', ())
+  if len(yaw) == len(speed) == 33:
+    accel = [abs(y) * v for y, v in zip(yaw, speed)]
+    if all(math.isfinite(a) and a >= 0 for a in accel):
+      accel.sort()
+      # Linear p97 of 33 model points, as used by sunnypilot's vision controller.
+      observation['curve_p97_mps2'] = accel[31] + .04 * (accel[32] - accel[31])
+  leads = getattr(model, 'leadsV3', ())
+  if leads:
+    lead = leads[0]
+    if (len(lead.t) == len(lead.x) == 6 and len(lead.y) and len(lead.v) and
+        lead.t[0] == 0 and abs(lead.t[1] - 2.) < .001 and lead.probTime == 0):
+      values = (lead.prob, lead.x[0], lead.y[0], lead.v[0], lead.x[1] - lead.x[0])
+      if all(math.isfinite(v) for v in values) and values[-1] >= 0:
+        observation['lead'] = dict(zip(('prob', 'x0', 'y0', 'v0', 'travel_2s_m'), values))
+  return observation
+
+
 def selected_tx_identity(frame):
   identity = getattr(frame, 'lx3Identity', None)
   if identity is None or not identity.valid:
@@ -520,6 +542,8 @@ class AutomaticController:
                             'data': selected_fields(sm[name], fields)}
           if name == 'modelV2':
             services[name]['data']['lateral_geometry'] = lateral_geometry_summary(sm[name])
+            if metadata.get('car_fingerprint') == 'HYUNDAI_PALISADE_LX3_HEV' and sm.valid[name] and sm.alive[name]:
+              services[name]['data']['forward_preview'] = forward_preview_inputs(sm[name])
         last_context = now
       with self.lock:
         self.recorder.update(services, now)

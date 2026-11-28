@@ -32,6 +32,7 @@ from openpilot.common.filter_simple import MyMovingAverage
 from openpilot.system.hardware import PC, TICI
 from openpilot.selfdrive.navd.helpers import Coordinate
 from openpilot.common.constants import CV
+from openpilot.selfdrive.modeld.constants import ModelConstants
 
 from openpilot.selfdrive.carrot.carrot_serv import CarrotServ
 
@@ -1159,39 +1160,32 @@ class CarrotMan:
 
   def carrot_curve_speed(self, sm):
     self.carrot_curve_speed_params()
-    if not sm.alive['carState'] and not sm.alive['modelV2']:
+    now = time.monotonic_ns()
+    # Both publishers use the host monotonic clock. 250 is Carrot's existing
+    # no-curve-limit value; a cached prediction must not set a fresh curve speed.
+    for service in ('carState', 'modelV2'):
+      stamp = sm.logMonoTime[service]
+      if not (sm.alive[service] and sm.valid[service] and stamp > 0 and 0 <= now - stamp <= 200_000_000):
         return 250
-    #print(len(sm['modelV2'].orientationRate.z))
-    if len(sm['modelV2'].orientationRate.z) == 0:
-        return 250
-
+    if not sm['carState'].canValid or sm['carState'].canTimeout:
+      return 250
     return self.vturn_speed(sm['carState'], sm)
 
   def vturn_speed(self, CS, sm):
-    TARGET_LAT_A = 1.9  # m/s^2
-
-    modelData = sm['modelV2']
-    v_ego = max(CS.vEgo, 0.1)
-    # Set the curve sensitivity
-    orientation_rate = np.array(modelData.orientationRate.z) * self.autoCurveSpeedFactor
-    velocity = np.array(modelData.velocity.x)
-
-    # Get the maximum lat accel from the model
-    max_index = np.argmax(np.abs(orientation_rate))
-    curv_direction = np.sign(orientation_rate[max_index])
-    max_pred_lat_acc = np.amax(np.abs(orientation_rate) * velocity)
-
-    # Get the maximum curve based on the current velocity
-    max_curve = max_pred_lat_acc / (v_ego**2)
-
-    # Set the target lateral acceleration
-    adjusted_target_lat_a = TARGET_LAT_A
-
-    # Get the target velocity for the maximum curve
-    #turnSpeed = max(abs(adjusted_target_lat_a / max_curve)**0.5  * 3.6, self.autoCurveSpeedLowerLimit)
-    turnSpeed = max(abs(adjusted_target_lat_a / max_curve)**0.5  * 3.6, 5)
-    turnSpeed = min(turnSpeed, 250)
-    return turnSpeed * curv_direction
+    model = sm['modelV2']
+    if (len(model.orientationRate.z) != ModelConstants.IDX_N or len(model.velocity.x) != ModelConstants.IDX_N or
+        not math.isfinite(CS.vEgo) or CS.vEgo < 0 or self.autoCurveSpeedFactor <= 0):
+      return 250
+    yaw = np.asarray(model.orientationRate.z) * self.autoCurveSpeedFactor
+    velocity = np.asarray(model.velocity.x)
+    if not (np.isfinite(yaw).all() and np.isfinite(velocity).all()):
+      return 250
+    magnitude = np.abs(yaw)
+    peak = float(np.max(magnitude * velocity))
+    if peak <= 0 or not math.isfinite(peak):
+      return 250
+    speed_kph = max(CS.vEgo, 0.1) * 3.6 * math.sqrt(1.9 / peak)
+    return float(np.sign(yaw[np.argmax(magnitude)])) * min(250., max(5., speed_kph))
 
   def carrot_navi_thread(self):
     self.carrot_navi_tcp_server(7712)
