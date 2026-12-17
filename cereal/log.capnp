@@ -159,6 +159,9 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     torqueNNLoad @118;
 
     soundsUnavailableDEPRECATED @47;
+    lx3AuthorityDenied @123;
+    lx3MonitoringRequired @124;
+    lx3SteeringLimited @125;
   }
 }
 
@@ -428,6 +431,7 @@ struct CanData {
   address @0 :UInt32;
   dat     @2 :Data;
   src     @3 :UInt8;
+  lx3Identity @4 :Car.Lx3TxIdentity;
 
   deprecated :group {
     busTime @1 :UInt16;
@@ -587,6 +591,7 @@ struct PandaState @0xa7649e2575e4591e {
   # reserved for forks building alternate experiences.
   controlsAllowedRESERVED1 @38 :Bool;
   controlsAllowedRESERVED2 @39 :Bool;
+  lx3Authority @40 :Car.Lx3Authority;
 
   enum FaultStatus {
     none @0;
@@ -810,6 +815,9 @@ struct SelfdriveState {
   experimentalMode @10 :Bool;
   personality @11 :LongitudinalPersonality;
   distanceTraveled @13 :Float32;
+  lx3LongRequest @14 :Bool;  # pending physical/armed request, not enabled or permission
+  lx3LongRefused @15 :Bool;  # drop an unaccepted pending session, acknowledged by Panda
+  lx3RefuseAfterSequence @16 :UInt32;
 
   enum OpenpilotState @0xdbe58b96d2d1ac61 {
     disabled @0;

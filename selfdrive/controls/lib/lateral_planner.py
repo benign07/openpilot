@@ -11,7 +11,8 @@ from cereal import log
 
 from openpilot.common.params import Params
 #from openpilot.selfdrive.controls.lib.lane_planner import LanePlanner
-from openpilot.selfdrive.controls.lib.lane_planner_2 import LanePlanner
+from openpilot.selfdrive.controls.lib.lane_planner_2 import LanePlanner, LateralMargin, DriverPositionHold
+from openpilot.selfdrive.controls.lib.approach_comfort import DrivingPreferences, ResponsePreferences
 from collections import deque
 
 TRAJECTORY_SIZE = 33
@@ -58,7 +59,8 @@ class LateralPlanner:
     self.lanelines_active = False
     self.lanelines_active_tmp = False
 
-    self.useLaneLineSpeedApply = self.params.get_int("UseLaneLineSpeed")
+    self.lane_speed_setting = self.params.get_int("UseLaneLineSpeed")
+    self.useLaneLineSpeedApply = self.lane_speed_setting
     self.pathOffset = float(self.params.get_int("PathOffset")) * 0.01
     self.useLaneLineMode = False
     self.plan_a = np.zeros((TRAJECTORY_SIZE, ))
@@ -73,6 +75,17 @@ class LateralPlanner:
     self.curve_speed = 0
     self.lanemode_possible_count = 0
     self.laneless_only = True
+    self.margin_supported = str(CP.carFingerprint) == 'HYUNDAI_PALISADE_LX3_HEV'
+    self.margin_preferences = DrivingPreferences()
+    self.margin_settings = self.margin_preferences.values.copy()
+    self.margin = LateralMargin()
+    self.margin_last_log = 0
+    self.margin_applied = 0.0
+    self.lane_curve_threshold = 0
+    self.response_preferences = ResponsePreferences()
+    self.response_settings = self.response_preferences.values.copy()
+    self.driver_position_hold = DriverPositionHold()
+    self.driver_position_applied = 0.0
 
   def reset_mpc(self, x0=None):
     if x0 is None:
@@ -85,6 +98,7 @@ class LateralPlanner:
     self.readParams -= 1
     if self.readParams <= 0:
       self.readParams = 10
+      self.lane_speed_setting = self.params.get_int("UseLaneLineSpeed")
       self.useLaneLineSpeedApply = sm['carState'].useLaneLineSpeed
       self.pathOffset = float(self.params.get_int("PathOffset")) * 0.01
       self.lateralPathCost = self.params.get_float("LatMpcPathCost") * 0.01
@@ -92,6 +106,10 @@ class LateralPlanner:
       LATERAL_ACCEL_COST = self.params.get_float("LatMpcAccelCost") * 0.01
       LATERAL_JERK_COST = self.params.get_float("LatMpcJerkCost") * 0.01
       STEERING_RATE_COST = self.params.get_float("LatMpcSteeringRateCost")
+      if self.margin_supported:
+        self.margin_settings = self.margin_preferences.read()
+        self.response_settings = self.response_preferences.read()
+        self.lane_curve_threshold = self.params.get_int('UseLaneLineCurveSpeed')
 
     # clip speed , lateral planning is not possible at 0 speed
     measured_curvature = sm['controlsState'].curvature
@@ -127,6 +145,8 @@ class LateralPlanner:
     #lane_change_prob = self.LP.l_lane_change_prob + self.LP.r_lane_change_prob
     #self.DH.update(sm['carState'], md, sm['carControl'].latActive, lane_change_prob, sm)
 
+    # Stock default selection: native zero is model mode. Position preferences
+    # never select another base path; explicit native lane settings still work.
     if self.useLaneLineSpeedApply == 0 or self.laneless_only:
       self.useLaneLineMode = False
     elif speed_kph >= self.useLaneLineSpeedApply + 2:
@@ -161,6 +181,91 @@ class LateralPlanner:
     #self.lanelines_active = True if self.LP.d_prob > 0.3 and self.LP.lanefull_mode else False
 
     self.path_xyz[:, 1] += self.pathOffset
+
+    self.margin_applied = 0.0
+    self.driver_position_applied = 0.0
+    position_enabled = self.margin_supported and bool(self.response_settings['DriverPositionHold'])
+    if self.margin_supported and (position_enabled or any(self.margin_settings[k] for k in ('YellowLineBiasCm','NearbyVehicleBiasCm'))):
+      cs=sm['carState'];now_ns=time.monotonic_ns()
+      valid=(cs.canValid and not cs.canTimeout and model_active and
+             all(sm.valid[k] and sm.alive[k] and 0<=now_ns-int(sm.logMonoTime[k])<=200_000_000
+                 for k in ('carState','carControl','radarState','modelV2')) and
+             abs(int(sm.logMonoTime['radarState'])-int(sm.logMonoTime['modelV2']))<=200_000_000)
+      corridor=[]
+      observed_position=float('nan')
+      if (valid and len(md.laneLines)>=3 and
+          all(len(md.laneLines[i].x)==TRAJECTORY_SIZE and len(md.laneLines[i].y)==TRAJECTORY_SIZE
+              and np.all(np.diff(md.laneLines[i].x)>0) for i in (1,2))):
+        # Align final base path (including stock offsets) to actual line x.
+        left=np.interp(self.path_xyz[:,0],md.laneLines[1].x,md.laneLines[1].y)
+        right=np.interp(self.path_xyz[:,0],md.laneLines[2].x,md.laneLines[2].y)
+        # Original lane midpoint near the vehicle, BEFORE edge clipping. Road
+        # edges are safety bounds, never a substitute lane-center measurement.
+        if all(abs(md.laneLines[i].x[0])<=.5 and md.laneLines[i].x[-1]>0 for i in (1,2)):
+          observed_position=-.5*sum(float(np.interp(0.,md.laneLines[i].x,md.laneLines[i].y)) for i in (1,2))
+        if len(md.roadEdges)>=2 and len(md.roadEdgeStds)>=2:
+          for i in (0,1):
+            edge=md.roadEdges[i]
+            if (np.isfinite(md.roadEdgeStds[i]) and md.roadEdgeStds[i]<=0.2 and
+                len(edge.x)==TRAJECTORY_SIZE and len(edge.y)==TRAJECTORY_SIZE and np.all(np.diff(edge.x)>0)):
+              y=np.interp(self.path_xyz[:,0],edge.x,edge.y)
+              if i==0:left=np.maximum(left,y)
+              else:right=np.minimum(right,y)
+        corridor=[(float(l),float(r),float(p),float(yaw)) for l,r,p,yaw,t in
+                  zip(left,right,self.path_xyz[:,1],self.plan_yaw,self.t_idxs) if 0<=t<=2.0]
+        if len(corridor)<3:corridor=[]
+      self.margin_applied=self.margin.update(self.margin_settings,sm['radarState'],now_ns=now_ns,
+        radar_ns=int(sm.logMonoTime['radarState']),valid=valid,
+        lane_mode=self.lanelines_active and abs(self.curve_speed)>self.lane_curve_threshold,
+        native_lane_enabled=self.useLaneLineSpeedApply != 0,
+        lat_active=sm['carControl'].latActive,blinkers=cs.leftBlinker or cs.rightBlinker,
+        steering_pressed=cs.steeringPressed or (position_enabled and self.driver_position_hold.released_ns is not None),
+        maneuver=md.meta.desire!=log.Desire.none or carrot.atc_active,
+        speed=v_ego_car,curvature=measured_curvature,left_code=int(cs.leftLaneLine),right_code=int(cs.rightLaneLine),
+        left_occupied=cs.leftBlindspot,right_occupied=cs.rightBlindspot,
+        probabilities=list(md.laneLineProbs)[1:3],stds=list(md.laneLineStds)[1:3],
+        corridor=corridor,legacy_offset=float(self.LP.offset_total+self.pathOffset))
+      if self.margin_applied != 0.0:
+        self.path_xyz[:,1] += self.margin_applied
+      self.driver_position_applied=self.driver_position_hold.update(enabled=position_enabled,now_ns=now_ns,
+        valid=valid and 30/3.6<=v_ego_car<=110/3.6,
+        lane_mode=self.lanelines_active and abs(self.curve_speed)>self.lane_curve_threshold,
+        lat_active=sm['carControl'].latActive,pressed=cs.steeringPressed,
+        blinkers=cs.leftBlinker or cs.rightBlinker,maneuver=md.meta.desire!=log.Desire.none or carrot.atc_active,
+        observed_position=observed_position,probabilities=list(md.laneLineProbs)[1:3],stds=list(md.laneLineStds)[1:3],
+        corridor=[(l,r,p+self.margin_applied,yaw) for l,r,p,yaw in corridor],
+        legacy_offset=float(self.LP.offset_total+self.pathOffset+self.margin_applied),
+        occupied=self.margin.withdraw_context[:2])
+      self.path_xyz[:,1] += self.driver_position_applied
+      if now_ns-self.margin_last_log>=500_000_000:
+        self.margin_last_log=now_ns
+        try:
+          cloudlog.debug({'lx3_lateral_margin':{'schema':1,'mono_ns':now_ns,
+            'settings':dict(self.margin_settings),'target':self.margin.target,'filtered':self.margin.value,
+            'applied':self.margin_applied,'reason':self.margin.reason,
+            'driver_position':{'enabled':bool(position_enabled),'applied':self.driver_position_applied,
+              'captured':self.driver_position_hold.captured,'reason':self.driver_position_hold.reason,
+              'observed_lane_relative':observed_position if np.isfinite(observed_position) else None,
+              'hold_s':3.,'return_s':5.,'additional_limit_m':.1},
+            'lane_mode':self.lanelines_active,'left_code':int(cs.leftLaneLine),'right_code':int(cs.rightLaneLine),
+            'lane_mode_gate':bool(self.lanelines_active and abs(self.curve_speed)>self.lane_curve_threshold),
+            'lat_active':bool(sm['carControl'].latActive),'input_valid':bool(valid),
+            'curve_speed':float(self.curve_speed),'lane_curve_threshold':float(self.lane_curve_threshold),
+            'native_lane_speed':float(self.useLaneLineSpeedApply),'effective_lane_speed':float(self.useLaneLineSpeedApply),
+            'lane_speed_setting':int(self.lane_speed_setting),
+            'lane_source':'runtime',
+            'speed_mps':float(v_ego_car),'curvature':float(measured_curvature),
+            'corridor':corridor,'qualification':self.margin.evidence,
+            'left_occupied':bool(cs.leftBlindspot),'right_occupied':bool(cs.rightBlindspot),
+            'legacy_offset':float(self.LP.offset_total+self.pathOffset),
+            'probabilities':list(md.laneLineProbs)[1:3],'stds':list(md.laneLineStds)[1:3],
+            'radar_mono_ns':int(sm.logMonoTime['radarState']),'model_mono_ns':int(sm.logMonoTime['modelV2']),
+            'scope':'bounded_preference_not_collision_avoidance_or_free_space_proof'}})
+        except Exception:
+          pass  # Diagnostic output cannot change the planner result.
+    else:
+      self.margin.reset('off')
+      self.driver_position_hold.reset('off')
 
     self.lat_mpc.set_weights(self.lateralPathCost, self.lateralMotionCost,
                              LATERAL_ACCEL_COST, LATERAL_JERK_COST,
@@ -265,6 +370,16 @@ class LateralPlanner:
     )
 
     lateralPlan.latDebugText = debugText
+    if self.margin_supported and any(self.margin_settings[k] for k in ('YellowLineBiasCm','NearbyVehicleBiasCm')):
+      lateralPlan.latDebugText += f" | margin={'shadow' if self.margin_settings['LateralMarginShadow'] else 'test'} {self.margin.value*100:.1f}cm {self.margin.reason}"
+      # UI telemetry uses the actually applied path shift, not the filtered
+      # shadow target or merely the option being enabled. No schema change.
+      lateralPlan.latDebugText += (f" | lx3_margin_v1={self.margin_applied*100:.4f},"
+                                   f"{self.margin.reason},{int(bool(self.margin_settings['LateralMarginShadow']))}")
+    if self.margin_supported:
+      stamp, mask = getattr(carrot, 'lx3_comfort_ui', (0, 0))
+      if 0 <= time.monotonic_ns()-stamp <= 200_000_000:
+        lateralPlan.latDebugText += f" | lx3_comfort_v1={stamp},{mask}"
     #lateralPlan.latDebugText = self.latDebugText
     #lateralPlan.laneWidthLeft = float(self.DH.lane_width_left)
     #lateralPlan.laneWidthRight = float(self.DH.lane_width_right)

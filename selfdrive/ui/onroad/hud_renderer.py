@@ -829,6 +829,17 @@ class HudRenderer(Widget):
       return
 
     now = time.localtime()
+    cp = ui_state.CP
+    if cp is not None and cp.carFingerprint == "HYUNDAI_PALISADE_LX3_HEV":
+      # No system clock change while driving. Never present the last boot as now.
+      from opendbc.car.hyundai.lx3_time import NetworkClock, display_time
+      from openpilot.common.time_helpers import min_date, MAX_DATE
+      if not hasattr(self, "_lx3_network_clock"):
+        self._lx3_network_clock = NetworkClock()
+        self._lx3_clock_bounds = min_date().timestamp(), MAX_DATE.timestamp()
+      wall = time.time()
+      lo, hi = self._lx3_clock_bounds
+      now = display_time(ui_state.sm, time.monotonic_ns(), wall, lo < wall < hi, self._lx3_network_clock)
     weekdays_en = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]  # UX: English weekday so date renders with the crisp Latin font (Inter-Bold)
 
     x = int(rect.x + 170)
@@ -836,14 +847,14 @@ class HudRenderer(Widget):
 
     if show_datetime in (1, 2):
       draw_text_ui_style(
-        time.strftime("%H:%M", now), int(rect.x + rect.width / 2), int(rect.y + 235), 225, rl.WHITE,  # UX: clock center, big
+        time.strftime("%H:%M", now) if now is not None else "--:--", int(rect.x + rect.width / 2), int(rect.y + 235), 225, rl.WHITE,  # UX: clock center, big
         font=self._font_clock,  # UX: Inter-Bold 200px bake -> crisp at 225 (was DISPLAY/KaiGen 48px -> ~5.8x upscale jaggies)
         border_width=3.0,
         shadow_offset=8.0,
         align="center_bottom",
       )
 
-    if show_datetime in (1, 3):
+    if now is not None and show_datetime in (1, 3):
       weekday = weekdays_en[(now.tm_wday + 1) % 7]
       date_text = f"{time.strftime('%m-%d', now)}({weekday})"
       draw_text_ui_style(

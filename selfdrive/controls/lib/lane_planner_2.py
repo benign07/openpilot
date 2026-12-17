@@ -37,6 +37,289 @@ def lerp(start, end, t):
 def max_abs(a, b):
   return a if abs(a) > abs(b) else b
 
+
+def path_offset_limits(corridor, legacy_offset, occupied=(False,False), *, strict=False):
+  """One LX3 clearance envelope for applying AND withdrawing preferences.
+
+  Strict qualification rejects uncertain corridors. Withdrawal still enforces
+  every available finite bound. This is not measured free space.
+  """
+  if strict and not corridor:return None
+  lower,upper=-.1,.1
+  for left,right,path,yaw in corridor:
+    if not all(math.isfinite(v) for v in (left,right,path,yaw)) or (strict and not 3.<=right-left<=4.):
+      if strict:return None
+      continue
+    footprint=1.12+2.53*abs(math.sin(yaw))
+    lower=max(lower,left+footprint+.30-path)
+    upper=min(upper,right-footprint-.30-path)
+  if math.isfinite(legacy_offset):
+    lower=max(lower,-.4-legacy_offset);upper=min(upper,.4-legacy_offset)
+  elif strict:return None
+  if occupied[0]:lower=max(0.,lower)
+  if occupied[1]:upper=min(0.,upper)
+  return lower,upper
+
+
+class LateralMargin:
+  """Small optional path preference, not obstacle avoidance or free-space proof.
+
+  Model path y is right-positive; radar yRel/dPath are left-positive. OEM side
+  occupancy vetoes movement toward that side; display icons/vehicle sizes never
+  enter this calculation. Only previously verified forward tracks trigger an
+  away preference. Rear/alongside radar coverage and CAN color age are unknown.
+  """
+  def __init__(self, dt=DT_MDL):
+    self.dt = dt
+    self.value = self.target = 0.0
+    self.reason = 'off'
+    self.tracks = {}
+    self.last_radar = 0
+    self.yellow_since = None
+    self.last_steer = -10_000_000_000
+    self.hold = [0, 0]
+    self.previous_shadow = None
+    self.withdraw_context = (False,False,[],0.)
+
+  def reset(self, reason):
+    self.value = 0.0
+    return self.withdraw(reason)
+
+  def withdraw(self, reason, shadow=False):
+    self.target = 0.0
+    self.reason = reason
+    self.tracks.clear()
+    self.last_radar = 0
+    self.yellow_since = None
+    self.hold = [0, 0]
+    self.value += max(-0.05*self.dt, min(0.05*self.dt, -self.value))
+    left_occupied,right_occupied,corridor,legacy_offset=self.withdraw_context
+    lower,upper=path_offset_limits(corridor,legacy_offset,(left_occupied,right_occupied))
+    self.value=max(lower,min(upper,self.value)) if lower<=0.<=upper else 0.
+    self.evidence = {'qualified':False,'lower':lower,'upper':upper,
+                     'occupied':[left_occupied,right_occupied]}
+    return 0.0 if shadow else self.value
+
+  def update(self, settings, radar, *, now_ns, radar_ns, valid, lane_mode, lat_active,
+             blinkers, steering_pressed, maneuver, speed, curvature, left_code,
+             right_code, left_occupied, right_occupied, probabilities, stds,
+             corridor, legacy_offset, native_lane_enabled=True):
+    yellow_cm, nearby_cm = settings['YellowLineBiasCm'], settings['NearbyVehicleBiasCm']
+    shadow = bool(settings['LateralMarginShadow'])
+    # Hard side/corridor vetoes also apply during a routine withdrawal. A low
+    # line probability must not leave a historical bias pointing at traffic.
+    occupied_veto=[bool(left_occupied),bool(right_occupied)]
+    for side,leads in enumerate((radar.leadsLeft,radar.leadsRight)):
+      sign=1 if side==0 else -1
+      for lead in leads:
+        if (lead.status and all(math.isfinite(v) for v in (lead.dRel,lead.dPath,lead.yRel)) and
+            0<lead.dRel<50 and 0<lead.dPath*sign<5 and lead.yRel*sign>0):
+          occupied_veto[side]=True
+    for lead in radar.leadsCutIn:
+      if lead.status and (not math.isfinite(lead.dRel) or 0<lead.dRel<40):
+        y=getattr(lead,'yRel',float('nan'))
+        if not math.isfinite(y) or abs(y)<.1:occupied_veto=[True,True]
+        else:occupied_veto[0 if y>0 else 1]=True
+    self.withdraw_context=(*occupied_veto,corridor,legacy_offset)
+    if not yellow_cm and not nearby_cm:
+      return self.reset('off')
+    if self.previous_shadow != shadow:
+      self.previous_shadow = shadow
+      return self.reset('shadow_mode_changed')
+    if not native_lane_enabled and not shadow:
+      # Native laneless control consumes the model action, not this path. Do
+      # not imply that an enabled preference is steering around nearby traffic.
+      return self.reset('native_lane_mode_disabled')
+    if not lat_active or (not lane_mode and not shadow):
+      return self.reset('inactive_laneless_or_control_off')
+    if not valid or not 0 <= now_ns-radar_ns <= 200_000_000:
+      return self.withdraw('stale_or_invalid_inputs', shadow)
+    if steering_pressed:self.last_steer = now_ns
+    if (len(probabilities)!=2 or len(stds)!=2 or not corridor or
+        not all(math.isfinite(v) for v in (*probabilities, *stds, speed, curvature, legacy_offset)) or
+        min(probabilities)<0.8 or max(stds)>0.15 or not 30/3.6<=speed<=110/3.6 or abs(curvature)>0.001):
+      return self.withdraw('lane_or_curve_unqualified', shadow)
+    # Every row is (left/right line y, final base path y, path heading), aligned
+    # spatially for the now..2s path. A conservative2.24m lateral envelope plus
+    #0.30m line margin and heading projection is used; not a mirror-clearance proof.
+    limits=path_offset_limits(corridor,legacy_offset,strict=True)
+    if limits is None:return self.withdraw('corridor_unqualified',shadow)
+    lower,upper=limits
+    # Do not repair an already out-of-corridor stock path through this preference.
+    # No new term is permitted to extend the legacy total0.4m offset bound.
+    if not lower<=0.0<=upper:
+      return self.reset('base_path_outside_margin')
+    occupied = [bool(left_occupied), bool(right_occupied)]
+    verified = [False, False]
+    uncertain = False
+    new_tracks = {}
+    new_radar = radar_ns != self.last_radar
+    for side, leads in enumerate((radar.leadsLeft, radar.leadsRight)):
+      sign = 1 if side==0 else -1
+      for lead in leads:
+        if not lead.status or not lead.radar or lead.radarTrackId<0:continue
+        values = (lead.dRel,lead.dPath,lead.yRel,lead.vLead,lead.vRel,lead.vLat)
+        if not all(math.isfinite(v) for v in values):
+          uncertain=True;continue
+        if not 0<lead.dRel<50:continue
+        # A sign-binned track is not automatically an adjacent-lane vehicle.
+        if lead.dPath*sign<=0 or lead.yRel*sign<=0:
+          uncertain=True;continue
+        if not 0.0<lead.dPath*sign<5.0:continue
+        occupied[side]=True  # Includes a vehicle straddling our lane boundary.
+        if not 2.0<lead.dPath*sign<5.0:continue
+        key=(side,int(lead.radarTrackId))
+        previous=self.tracks.get(key)
+        since=radar_ns
+        if previous:
+          stamp,start,d,path,velocity=previous
+          dt=(radar_ns-stamp)/1e9
+          if (0<=dt<=0.2 and abs(lead.dRel-d-lead.vRel*dt)<1.5
+              and abs(lead.dPath-path)<0.5 and abs(lead.vLead-velocity)<5.0):
+            since=start
+          else:
+            self.hold[side]=0  # A reused radar slot is not the old vehicle.
+        new_tracks[key]=(radar_ns,since,lead.dRel,lead.dPath,lead.vLead)
+        if (5.0<lead.dRel<25.0 and lead.vLead>3.0 and abs(lead.vLat)<0.8
+            and radar_ns-since>=1_000_000_000):
+          verified[side]=True
+          if new_radar:self.hold[side]=now_ns+3_000_000_000
+    self.tracks = new_tracks
+    self.last_radar = radar_ns
+    if uncertain or any(t.status and (not math.isfinite(t.dRel) or 0<t.dRel<40) for t in radar.leadsCutIn):
+      return self.withdraw('side_geometry_or_cutin_uncertain', shadow)
+    # Retain a just-observed same-direction car briefly as it leaves front radar.
+    # OEM occupancy prevents a contradictory movement, not a metric distance.
+    away = [verified[i] or now_ns<self.hold[i] for i in (0,1)]
+    occupied = [occupied[i] or away[i] for i in (0,1)]
+    yellow = (left_code in (20,21,24,25) and right_code//10!=2 and not occupied[0]
+              and legacy_offset<=0.0 and curvature>=-0.0002)
+    if yellow:
+      if self.yellow_since is None:self.yellow_since=now_ns
+    else:self.yellow_since=None
+    self.target=0.0;self.reason='no_persistent_target'
+    if blinkers or maneuver or now_ns-self.last_steer<3_000_000_000:
+      self.reason='maneuver_or_driver_holdoff'
+      self.yellow_since=None
+      self.hold=[0,0]
+    elif all(occupied):
+      self.reason='both_sides_occupied'
+    elif nearby_cm and away[0] and not occupied[1]:
+      self.target=nearby_cm*0.01;self.reason='away_from_left_vehicle'
+    elif nearby_cm and away[1] and not occupied[0]:
+      self.target=-nearby_cm*0.01;self.reason='away_from_right_vehicle'
+    elif yellow_cm and self.yellow_since is not None and now_ns-self.yellow_since>=2_000_000_000:
+      self.target=-yellow_cm*0.01;self.reason='toward_left_yellow'
+    # Moving away from a right vehicle cannot bypass the protections on a
+    # yellow left boundary, including the user's separately selected amount.
+    if self.target < 0.0 and left_code//10 == 2:
+      if not yellow_cm or self.yellow_since is None or now_ns-self.yellow_since < 2_000_000_000:
+        self.target=0.0;self.reason='yellow_boundary_veto'
+      else:
+        self.target=max(self.target,-yellow_cm*0.01)
+    # Occupancy/corridor constraints override the smoothing history.
+    if occupied[0]:lower=max(0.0,lower)
+    if occupied[1]:upper=min(0.0,upper)
+    self.target=max(lower,min(upper,self.target))
+    rate=0.02 if abs(self.target)>abs(self.value) and self.target*self.value>=0 else 0.05
+    self.value += max(-rate*self.dt,min(rate*self.dt,self.target-self.value))
+    self.value=max(lower,min(upper,self.value))
+    self.evidence={'qualified':True,'lower':lower,'upper':upper,'occupied':occupied,
+                   'verified':verified,'hold_until_ns':list(self.hold),
+                   'tracks':[{'side':key[0],'slot':key[1],'since_ns':row[1],
+                              'distance':row[2],'d_path':row[3],'speed':row[4]}
+                             for key,row in self.tracks.items()]}
+    return 0.0 if shadow else self.value
+
+class DriverPositionHold:
+  """Bounded manual position preference, not online learning or obstacle avoidance."""
+  def __init__(self):
+    self.reset('off')
+
+  def reset(self, reason):
+    self.value = self.captured = 0.0
+    self.press_since = self.press_offset = self.released_ns = None
+    self.last_ns = None
+    self.positions = []
+    self.press_variance = 0.
+    self.bounds_context = ([],0.,(False,False))
+    self.reason = reason
+    return 0.0
+
+  def withdraw(self, reason, dt):
+    self.press_since = self.press_offset = self.released_ns = None
+    self.positions = []
+    self.value += max(-.05*dt,min(.05*dt,-self.value))
+    lower,upper=path_offset_limits(*self.bounds_context)
+    self.value=max(lower,min(upper,self.value)) if lower<=0.<=upper else 0.
+    self.reason=reason
+    return self.value
+
+  def update(self, *, enabled, now_ns, valid, lane_mode, lat_active, pressed, blinkers, maneuver,
+             observed_position, probabilities, stds, corridor, legacy_offset, occupied):
+    if not enabled:return self.reset('off')
+    if not lane_mode or not lat_active:return self.reset('inactive_or_unqualified')
+    if blinkers or maneuver:return self.reset('maneuver')
+    self.bounds_context=(corridor,legacy_offset,occupied)
+    dt=.05 if self.last_ns is None else (now_ns-self.last_ns)/1e9
+    self.last_ns=now_ns
+    if not 0<dt<=.2:return self.withdraw('input_gap',.05)
+    # A positive side veto cancels the historical preference permanently.
+    if (occupied[0] and self.value<0.) or (occupied[1] and self.value>0.):
+      return self.reset('occupied_side')
+    if not valid:return self.withdraw('input_quality',dt)
+    if (len(probabilities)!=2 or len(stds)!=2 or not corridor or
+        not all(math.isfinite(v) for v in (*probabilities,*stds,observed_position,legacy_offset)) or
+        min(probabilities)<.8 or max(stds)>.15):
+      return self.withdraw('lane_quality',dt)
+    limits=path_offset_limits(corridor,legacy_offset,occupied,strict=True)
+    if limits is None:return self.withdraw('corridor_quality',dt)
+    lower,upper=limits
+    if not lower<=0.<=upper:return self.reset('base_path_outside_margin')
+    previous=list(self.positions)
+    self.positions=(self.positions+[observed_position])[-6:]
+    observed_mean=sum(self.positions)/len(self.positions)
+    if pressed:
+      if self.press_since is None:
+        self.press_since=now_ns
+        self.press_offset=(sum(previous)/6 if len(previous)==6 and max(previous)-min(previous)<=.04 else None)
+        self.press_variance=(sum((v-self.press_offset)**2 for v in previous)/5
+                             if self.press_offset is not None else 0.)
+      self.released_ns=None
+      self.value=0.
+      self.reason='observing_manual_adjustment'
+      return 0.
+    if self.press_since is not None:
+      duration=now_ns-self.press_since
+      variance=sum((v-observed_mean)**2 for v in self.positions)/5 if len(self.positions)==6 else math.inf
+      threshold=max(.05,2.*max(stds)/math.sqrt(6.),3.*math.sqrt((self.press_variance+variance)/6.))
+      shifted=(self.press_offset is not None and len(self.positions)==6 and max(self.positions)-min(self.positions)<=.04 and
+               abs(observed_mean-self.press_offset)+1e-9>=threshold)
+      self.press_since=self.press_offset=None
+      if duration<300_000_000 or not shifted:return self.withdraw('no_confirmed_displacement',dt)
+      # Store a lane-relative position, not an angle or a past additional
+      # offset. A changing legacy/automatic bias must not add to the hold.
+      self.captured=legacy_offset+max(lower,min(upper,observed_mean-legacy_offset))
+      self.released_ns=now_ns
+    if self.released_ns is None:
+      if self.value!=0.:
+        # A quality withdrawal never reactivates the old captured target.
+        return self.withdraw('withdrawing_previous_position',dt)
+      self.reason='waiting_for_manual_adjustment'
+      self.value=0.
+      return 0.
+    age=(now_ns-self.released_ns)/1e9
+    if not 0<=age<8.:return self.reset('completed')
+    u=max(0.,min(1.,(age-3.)/5.))
+    smooth=u*u*u*(10.+u*(-15.+6.*u))
+    desired=(self.captured-legacy_offset)*(1.-smooth)
+    # A changing existing bias may exceed the 10cm ADDITIONAL envelope. Keep
+    # the envelope; do not turn an ordinary bias decay into an abrupt reset.
+    self.value=max(lower,min(upper,desired))
+    self.reason='holding_3s' if age<3. else 'returning_5s'
+    return self.value
+
+
 class LanePlanner:
   def __init__(self):
     self.ll_t = np.zeros((TRAJECTORY_SIZE,))

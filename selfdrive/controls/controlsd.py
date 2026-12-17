@@ -30,6 +30,9 @@ from selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.selfdrive.carrot.carrot_controls import CarrotControls
+from opendbc.car.hyundai.lx3_buttons import uses_lx3_authority
+from openpilot.selfdrive.car.lx3_authority import configure_control, control_inputs_fresh
+from openpilot.selfdrive.controls.lib.notification_preferences import TrafficHapticPreferences, TrafficSignalNotice
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -43,6 +46,8 @@ class Controls:
     self.params = Params()
     cloudlog.info("controlsd is waiting for CarParams")
     self.CP = messaging.log_from_bytes(self.params.get("CarParams", block=True), car.CarParams)
+    self.signal_notice = (TrafficSignalNotice(Params('/dev/shm/params'), TrafficHapticPreferences(), self.params)
+                          if uses_lx3_authority(self.CP) else None)
     cloudlog.info("controlsd got CarParams")
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP)
@@ -123,8 +128,24 @@ class Controls:
     standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, MIN_LATERAL_CONTROL_SPEED) or CS.standstill
     CC.latActive = ((self.sm['selfdriveState'].active or lateral_enabled) and CS.latEnabled and
                     not CS.steerFaultTemporary and not CS.steerFaultPermanent and not standstill)
-    CC.latActive = self.carrot_controls.lat_suspend_control(CS, CC.latActive)
+    if not uses_lx3_authority(self.CP):
+      CC.latActive = self.carrot_controls.lat_suspend_control(CS, CC.latActive)
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
+    if uses_lx3_authority(self.CP):
+      now = time.monotonic_ns()
+      fresh = control_inputs_fresh(self.sm, now)
+      lat_allowed, long_allowed = configure_control(CC, CS, self.sm['onroadEvents'], CC.enabled,
+        self.params.get_bool('AlwaysLateral'), driving_gear, fresh, now,
+        long_request=self.sm['selfdriveState'].lx3LongRequest, refuse_long=self.sm['selfdriveState'].lx3LongRefused,
+        refuse_after=self.sm['selfdriveState'].lx3RefuseAfterSequence)
+      # Permission persists across low-speed/driver-coexistence intervals;
+      # actual actuator output still follows stock speed and suspension rules.
+      CC.latActive = self.carrot_controls.lat_suspend_control(
+        CS, lat_allowed and not standstill, explicit_resume_supported=hasattr(CC, 'manualSteeringResume'))
+      CC.longActive = CC.longActive and long_allowed
+    CC.manualSteeringScale = self.carrot_controls.manual_steering.scale
+    if hasattr(CC, 'manualSteeringResume'):
+      CC.manualSteeringResume = self.carrot_controls.manual_steering.resuming
 
     actuators = CC.actuators
     actuators.longControlState = self.LoC.long_control_state
@@ -243,6 +264,8 @@ class Controls:
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
+    if self.signal_notice is not None:
+      hudControl.audibleAlert = self.signal_notice.for_car_control(self.sm, CC, CS, time.monotonic())
 
     radarState = self.sm['radarState']
     leadOne = radarState.leadOne

@@ -74,6 +74,46 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
 #endif
 
   switch (req->request) {
+    case SPI_DIAGNOSTICS_REQUEST: {
+      COMPILE_TIME_ASSERT(sizeof(spi_diagnostics_t) == SPI_DIAGNOSTICS_SIZE);
+      COMPILE_TIME_ASSERT(sizeof(spi_diagnostics_t) <= USBPACKET_MAX_SIZE);
+      if ((req->param1 == SPI_DIAGNOSTICS_VERSION) && (req->param2 == 0U)) {
+        ENTER_CRITICAL();
+        spi_diagnostics_t status = spi_diagnostics;
+        status.version = SPI_DIAGNOSTICS_VERSION;
+        status.size = sizeof(status);
+        status.legacy_checksum_errors = spi_checksum_error_count;
+        EXIT_CRITICAL();
+        (void)memcpy(resp, &status, sizeof(status));
+        resp_len = sizeof(status);
+      }
+      break;
+    }
+#ifdef CANFD
+    case LX3_STATUS_REQUEST:
+    case LX3_STATE_REQUEST: {
+      COMPILE_TIME_ASSERT(sizeof(lx3_status_t) == LX3_STATUS_SIZE);
+      ENTER_CRITICAL();
+      if (req->request == LX3_STATE_REQUEST) lx3_native_control(req->request, req->param1, req->param2);
+      const lx3_status_t status = lx3_native_status();
+      EXIT_CRITICAL();
+      (void)memcpy(resp, &status, sizeof(status));
+      resp_len = sizeof(status);
+      break;
+    }
+    case LX3_EPOCH_HIGH_REQUEST:
+    case LX3_EPOCH_LOW_REQUEST:
+    case LX3_BINDING_HIGH_REQUEST:
+    case LX3_BINDING_LOW_REQUEST:
+    case LX3_SEQUENCE_REQUEST:
+    case LX3_CONFIG_REQUEST:
+    case LX3_REVOKE_ACK_REQUEST:
+    case LX3_REFUSAL_REQUEST:
+      ENTER_CRITICAL();
+      lx3_native_control(req->request, req->param1, req->param2);
+      EXIT_CRITICAL();
+      break;
+#endif
     // **** 0xa8: get microsecond timer
     case 0xa8:
       time = microsecond_timer_get();

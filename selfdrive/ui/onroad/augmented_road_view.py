@@ -1,4 +1,6 @@
 import time
+import math
+import re
 import numpy as np
 import pyray as rl
 from cereal import log, messaging
@@ -32,6 +34,300 @@ ROAD_CAM_MIN_SPEED = 15.0  # m/s (34 mph)
 INF_POINT = np.array([1000.0, 0.0, 0.0])
 
 
+def _oem_bits(raw, start, size, little=True):
+  if little:
+    return (int.from_bytes(raw, 'little') >> start) & ((1 << size)-1)
+  value = 0
+  for _ in range(size):
+    value = (value << 1) | ((raw[start//8] >> (start % 8)) & 1)
+    start = start+15 if start % 8 == 0 else start-1
+  return value
+
+
+def _decode_oem_surround(address, raw, *, empty_slots=False):
+  """Only actual OEM slots; 1EA cannot identify vehicle type. CRC checked by caller."""
+  if len(raw) != 32 or address not in (0x1EA, 0x162):
+    return {}
+  layout = ({'LF':(74,46,70),'RF':(98,75,94),'LR':(162,139,152),'RR':(186,163,172)}
+            if address == 0x1EA else {'LF':(112,117,128),'RF':(136,141,152),'LR':(163,175,176),'RR':(192,197,205)})
+  result = {}
+  for side, (typ, distance, lateral) in layout.items():
+    code = _oem_bits(raw, typ, 3 if address == 0x1EA else 5, address != 0x1EA)
+    if empty_slots:
+      raw_d = _oem_bits(raw, distance, 11 if side.endswith('F') else 8, not (address == 0x162 and side == 'LR'))
+      raw_y = _oem_bits(raw, lateral, 6 if address == 0x1EA and side.endswith('R') else 7,
+                        not (address == 0x1EA and side.endswith('F')))
+      result[side] = code == raw_d == raw_y == 0
+      continue
+    # Keep hidden/unknown object codes distinct from a generic visible object.
+    if not (1 <= code <= (3 if address == 0x1EA else 12)):
+      if code:
+        result[side] = None  # Hidden/unsupported class wins over a generic slot.
+      continue
+    d = .1*_oem_bits(raw, distance, 11 if side.endswith('F') else 8, not (address == 0x162 and side == 'LR'))
+    lat = .1*_oem_bits(raw, lateral, 6 if address == 0x1EA and side.endswith('R') else 7,
+                       not (address == 0x1EA and side.endswith('F')))
+    if 0.0 < d <= 100.0 and 0.0 < lat <= 8.0:
+      result[side] = {'distance':d,'lateral':lat,'class':0 if address == 0x1EA else code,
+                      'white':code in (2,3) if address == 0x1EA else code % 2 == 0}
+  return result
+
+
+def _oem_margin_status(text):
+  match = re.search(r'(?:^| \| )lx3_margin_v1=(-?\d+(?:\.\d+)?),([a-z_]+),([01])(?:$| \| )', text)
+  if match is None:
+    return None
+  cm, reason, shadow = float(match[1]), match[2], match[3] == '1'
+  if shadow or not math.isfinite(cm) or not .005 <= abs(cm) <= 10.001:
+    return None
+  if (reason == 'away_from_left_vehicle' and cm > 0 or
+      reason == 'away_from_right_vehicle' and cm < 0):
+    return cm
+  return None
+
+
+def _oem_comfort_status(text, now_ns):
+  match = re.search(r'(?:^| \| )lx3_comfort_v1=(\d+),([0-7])(?:$| \| )', text)
+  if match is None or not 0 <= now_ns-int(match[1]) <= 200_000_000:
+    return 0
+  return int(match[2])
+
+
+def _oem_native_clock_offset_ns():
+  # Panda's C++ can publisher uses BOOTTIME; UI/control plans use MONOTONIC.
+  # Re-read after suspend. Keep packet age limits; never replace source age
+  # with receive time to make an old object look fresh.
+  boot = getattr(time, 'CLOCK_BOOTTIME', None)
+  if boot is None:
+    return 0
+  before = time.monotonic_ns()
+  native = time.clock_gettime_ns(boot)
+  after = time.monotonic_ns()
+  return max(0, native-(before+after)//2)
+
+
+class OemSurroundOverlay:
+  """Receive-only icons projected onto the real camera image; no control input."""
+  def __init__(self):
+    self.socket = None
+    self.frames = {}
+    self.empty_frames = {}
+    self.filter_lead = None
+    self.last_poll = 0.0
+    self.param_at = 0.0
+    self.enabled = False
+    self.bus = None
+    self.echo_bus = None
+    self.checksum = None
+    self.warned = False
+
+  @staticmethod
+  def project_icon(side, target, renderer, model, rect):
+    # Rear/alongside slots outside the forward camera must never be clamped
+    # onto an invented position in front. These are symbols, not image boxes.
+    if not side.endswith('F') or renderer is None:
+      return None
+    try:
+      distance = float(target['distance'])
+      lateral = float(target['lateral'])*(-1 if side.startswith('L') else 1)
+      if not 0 < abs(lateral) <= 8.0 or float(target['lateral']) <= 0:
+        return None
+      xs, zs = list(model.position.x), list(model.position.z)
+      height = float(renderer._path_offset_z)
+      matrix = [[float(v) for v in row] for row in renderer._car_space_transform]
+      if (not 2 <= len(xs) == len(zs) <= 33 or len(matrix) != 3 or any(len(r) != 3 for r in matrix) or
+          not all(math.isfinite(v) for v in (*xs,*zs,distance,lateral,height,*sum(matrix,[]))) or
+          any(a >= b for a,b in zip(xs,xs[1:])) or not max(2.,xs[0]) <= distance <= xs[-1]):
+        return None
+      i = next(i for i in range(len(xs)-1) if distance <= xs[i+1])
+      z = zs[i]+(distance-xs[i])/(xs[i+1]-xs[i])*(zs[i+1]-zs[i])+height
+      def project(y):
+        values = [sum(a*b for a,b in zip(row,(distance,y,z))) for row in matrix]
+        if not all(math.isfinite(v) for v in values) or values[2] <= 1e-6:
+          return None
+        return values[0]/values[2],values[1]/values[2]
+      point,left,right = project(lateral),project(lateral-.8),project(lateral+.8)
+      if point is None or left is None or right is None:
+        return None
+      x,y = point
+      width = min(96.,max(18.,abs(right[0]-left[0])))
+      h = width*(1.0 if target['class'] in (5,6) else .7)
+      if not (rect.x <= x-width/2 and x+width/2 <= rect.x+rect.width and
+              rect.y <= y-h and y+22 <= rect.y+rect.height):
+        return None
+      return x,y,width,h
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+      return None
+
+  def render(self, rect, renderer=None, camera_service='roadCameraState'):
+    sm = ui_state.sm
+    cp = ui_state.CP
+    if cp is None or str(cp.carFingerprint) != 'HYUNDAI_PALISADE_LX3_HEV':
+      return
+    now = time.monotonic()
+    if now >= self.param_at:
+      self.enabled = ui_state.params.get_int('EnableCornerRadar') > 0
+      self.param_at = now+2.0
+    if not self.enabled:
+      self.frames.clear()
+      self.empty_frames.clear()
+      self.socket = None
+    fresh = lambda k: sm.valid[k] and sm.alive[k] and 0 <= now-sm.logMonoTime[k]/1e9 <= .2
+    if not fresh('carState') or not sm['carState'].canValid or sm['carState'].canTimeout:
+      self.frames.clear()
+      self.empty_frames.clear()
+      return
+    if self.enabled and self.socket is None:
+      from opendbc.car.hyundai.hyundaicanfd import CanBus, hkg_can_fd_checksum, LX3SurroundDisplay
+      self.bus = CanBus(cp).CAM
+      self.echo_bus = CanBus(cp).ECAN | 0x80
+      self.checksum = hkg_can_fd_checksum
+      # The separate UI bootstrap can safely run with the prior source bundle.
+      self.filter_lead = getattr(LX3SurroundDisplay, 'eligible', None)
+      self.socket = messaging.sub_sock('can')
+    if self.enabled and now-self.last_poll >= .04:
+      self.last_poll = now
+      native_offset_ns = _oem_native_clock_offset_ns()
+      # Bound work per rendered frame. Queued old messages cannot refresh a
+      # slot because Event timestamps are checked, rather than receive time.
+      for _ in range(12):
+        event = messaging.recv_one_or_none(self.socket)
+        if event is None:
+          break
+        stamp = (int(event.logMonoTime)-native_offset_ns)/1e9
+        if not event.valid or not 0 <= time.monotonic()-stamp <= .2:
+          continue
+        for packet in event.can:
+          if int(packet.src) not in (self.bus, self.echo_bus) or packet.address not in (0x1EA, 0x162):
+            continue
+          raw = bytes(packet.dat)
+          if len(raw) == 32 and int.from_bytes(raw[:2], 'little') == self.checksum(packet.address, None, raw):
+            self.frames[(int(packet.src), int(packet.address))] = (stamp, _decode_oem_surround(int(packet.address), raw))
+            self.empty_frames[(int(packet.src), int(packet.address))] = (
+              stamp, _decode_oem_surround(int(packet.address), raw, empty_slots=True))
+    targets = {}
+    # Mirror the cluster's actual emitted display when Panda confirms TX.
+    # sendcan intent alone is never used. A fresh empty TX frame also clears
+    # original targets; do not merge an older/source icon back into that slot.
+    display_bus = self.echo_bus if any(
+      0 <= now-self.frames.get((self.echo_bus, address), (0.0, {}))[0] <= .2
+      for address in (0x1EA, 0x162)) else self.bus
+    # Prefer the wider CCNC classes; do not infer a type from 1EA colour.
+    for address in (0x1EA, 0x162):
+      stamp, values = self.frames.get((display_bus, address), (0.0, {}))
+      if 0 <= now-stamp <= .2:
+        targets.update(values)
+    targets = {side:target for side,target in targets.items() if target is not None}
+    # A 1EA colour/CCNC BOX is not a vehicle class. A neutral marker is allowed
+    # only if the original camera module itself displayed the matching slot.
+    # A stable host supplement in an empty source also needs a matching track.
+    original = {}
+    for address in (0x1EA,0x162):
+      stamp,values = self.frames.get((self.bus,address),(0.0,{}))
+      if 0 <= now-stamp <= .2:
+        original.update(values)
+    def original_visible(side,target):
+      source = original.get(side)
+      return (source is not None and source['class'] in (0,1,2,3,4,5,6,9,10,11,12) and
+              abs(source['distance']-target['distance']) <= max(2.,target['distance']*.1) and
+              abs(source['lateral']-target['lateral']) <= .6)
+    def tracked_supplement(side,target):
+      # An actual emitted generic slot needs fresh matching radar occupancy.
+      # Its producer checks stability; neither path claims a vehicle class.
+      if display_bus != self.echo_bus or not callable(self.filter_lead) or not fresh('radarState') or not fresh('modelV2'):
+        return False
+      for address in (0x1EA,0x162):
+        stamp,empty = self.empty_frames.get((self.bus,address),(0.,{}))
+        if not 0 <= now-stamp <= .2 or not empty.get(side,False):
+          return False
+      radar = sm['radarState']
+      if not 0 < radar.mdMonoTime <= time.monotonic_ns() or time.monotonic_ns()-radar.mdMonoTime > 200_000_000:
+        return False
+      if any(radar.radarErrors.to_dict().values()):
+        return False
+      leads = radar.leadsLeft if side == 'LF' else radar.leadsRight if side == 'RF' else []
+      for lead in list(leads)[:16]:
+        if (self.filter_lead(lead,0 if side == 'LF' else 1,sm['modelV2']) and
+            abs(lead.dRel-target['distance']) <= max(2.,target['distance']*.1) and
+            abs(abs(lead.yRel)-target['lateral']) <= .6):
+          return True
+      return False
+    targets = {side:target for side,target in targets.items() if target['class'] in (3,4,5,6,9,10,11,12) or
+               (target['class'] in (0,1,2) and (original_visible(side,target) or tracked_supplement(side,target)))}
+    cm = None
+    comfort = 0
+    if fresh('lateralPlan') and fresh('carControl') and sm['carControl'].latActive and sm['lateralPlan'].mpcSolutionValid:
+      cm = _oem_margin_status(str(sm['lateralPlan'].latDebugText))
+    if fresh('lateralPlan') and fresh('longitudinalPlan') and fresh('carControl') and sm['carControl'].longActive:
+      comfort = _oem_comfort_status(str(sm['lateralPlan'].latDebugText), time.monotonic_ns())
+    if not self.enabled and cm is None and not comfort:
+      return
+    # Reuse the exact active road/wide-camera transform and model ground plane
+    # used by the existing path/lead renderer. No separate map or screen-edge
+    # placement, no lateral multiplier and no forced projection without calib.
+    camera_age = now-(int(sm.logMonoTime[camera_service])-_oem_native_clock_offset_ns())/1e9
+    wide_euler = getattr(sm['liveCalibration'],'wideFromDeviceEuler',[])
+    wide_ready = camera_service != 'wideRoadCameraState' or (
+      len(wide_euler) == 3 and all(math.isfinite(v) for v in wide_euler))
+    projection_ready = (renderer is not None and fresh('modelV2') and sm.alive[camera_service] and
+      sm.valid[camera_service] and 0 <= camera_age <= .2 and wide_ready and
+      sm.alive['liveCalibration'] and sm.valid['liveCalibration'] and
+      0 <= now-sm.logMonoTime['liveCalibration']/1e9 <= 1.0 and
+      sm['liveCalibration'].calStatus == CALIBRATED and len(sm['liveCalibration'].rpyCalib) == 3 and
+      all(math.isfinite(v) for v in sm['liveCalibration'].rpyCalib))
+    visible = 0
+    for side, target in targets.items():
+      projected = self.project_icon(side,target,renderer,sm['modelV2'],rect) if projection_ready else None
+      if projected is None:
+        continue
+      tx,ty,w,h = projected
+      visible += 1
+      colour = rl.WHITE if target['white'] else rl.Color(165,175,185,255)
+      # Known OEM car/truck types get a silhouette. Original OEM-visible slots
+      # without a vehicle type stay neutral boxes; unfiltered radar fills are excluded.
+      rl.draw_rectangle_lines_ex(rl.Rectangle(tx-w/2,ty-h,w,h), 2, colour)
+      if target['class'] in (3,4,5,6):
+        rl.draw_rectangle_lines_ex(rl.Rectangle(tx-w*.30,ty-h*.9,w*.6,h*.3), 2, colour)
+        rl.draw_line(int(tx-w*.4),int(ty-h*.18),int(tx+w*.4),int(ty-h*.18),colour)
+      draw_text_ui_style(f"{target['distance']:.0f}m",tx,ty+14,17,colour,align='center',shadow_offset=0)
+    x,y = rect.x+24,rect.y+rect.height-130
+    if self.enabled:
+      state = f'주변 대상 {visible}개' if projection_ready else '주변 표시 · 영상 정보 확인 중'
+      draw_text_ui_style(state,x,y,18,rl.LIGHTGRAY,align='left_center',shadow_offset=0)
+    if cm is not None:
+      label = '거리두기 적용 중 '+('→' if cm > 0 else '←')+f' {abs(cm):.1f}cm'
+      draw_text_ui_style(label,x,y-30,20,rl.GREEN,align='left_center',shadow_offset=0)
+    if comfort:
+      # Bit1 also includes a positive stop-go acceleration ceiling. It does
+      # not prove zero propulsion or physical freewheeling on this powertrain.
+      parts = [name for bit,name in ((1,'가속 억제'),(2,'미리 감속'),(4,'정차')) if comfort & bit]
+      draw_text_ui_style('부드러운 감속 적용 중 · '+' · '.join(parts),x,y-60,20,rl.SKYBLUE,align='left_center',shadow_offset=0)
+
+
+def _render_driving_status(rect):
+  """Small plan-status labels using existing UI messages; no CAN subscription."""
+  cp, sm = ui_state.CP, ui_state.sm
+  if cp is None or str(cp.carFingerprint) != 'HYUNDAI_PALISADE_LX3_HEV':
+    return
+  now = time.monotonic()
+  fresh = lambda k: sm.valid[k] and sm.alive[k] and 0 <= now-sm.logMonoTime[k]/1e9 <= .2
+  if (not fresh('carState') or not sm['carState'].canValid or sm['carState'].canTimeout or
+      not fresh('carControl') or not fresh('lateralPlan')):
+    return
+  plan, control = sm['lateralPlan'], sm['carControl']
+  text = str(plan.latDebugText)
+  cm = _oem_margin_status(text) if control.latActive and plan.mpcSolutionValid else None
+  comfort = _oem_comfort_status(text, time.monotonic_ns()) if control.longActive and fresh('longitudinalPlan') else 0
+  x, y = rect.x+24, rect.y+rect.height-130
+  if cm is not None:
+    draw_text_ui_style('거리두기 적용 중 '+('→' if cm > 0 else '←')+f' {abs(cm):.1f}cm',
+                       x,y-30,20,rl.GREEN,align='left_center',shadow_offset=0)
+  if comfort:
+    parts = [name for bit,name in ((1,'가속 억제'),(2,'미리 감속'),(4,'정차')) if comfort & bit]
+    draw_text_ui_style('부드러운 감속 적용 중 · '+' · '.join(parts),
+                       x,y-60,20,rl.SKYBLUE,align='left_center',shadow_offset=0)
+
+
 class AugmentedRoadView(CameraView):
   def __init__(self, stream_type: VisionStreamType = VisionStreamType.VISION_STREAM_ROAD):
     super().__init__("camerad", stream_type)
@@ -49,6 +345,9 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer = HudRenderer()
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverStateRenderer()
+    # Keep the road UI lightweight: do not instantiate the optional OEM
+    # overlay, which owns an extra CAN subscriber and decodes/projects slots.
+    # OEM cluster/HUD forwarding and control-side sensing are independent.
 
     # debug
     self._pm = messaging.PubMaster(['uiDebug'])
@@ -89,6 +388,7 @@ class AugmentedRoadView(CameraView):
     # Draw all UI overlays
     self.model_renderer.render(self._content_rect)
     self._hud_renderer.render(self._content_rect)
+    _render_driving_status(self._content_rect)
     self.alert_renderer.render(self._content_rect)
     self.driver_state_renderer.render(self._content_rect)
 
@@ -100,6 +400,7 @@ class AugmentedRoadView(CameraView):
 
     # Draw colored border based on driving state
     self._draw_border_carrot(rect)
+    self.alert_renderer.render_notification_border(rect)
 
     # publish uiDebug
     msg = messaging.new_message('uiDebug')

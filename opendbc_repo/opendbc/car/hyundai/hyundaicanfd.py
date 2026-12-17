@@ -1,4 +1,5 @@
 import copy
+import math
 import numpy as np
 from opendbc.car import CanBusBase
 from opendbc.car.crc import CRC16_XMODEM
@@ -87,7 +88,9 @@ class CanBus(CanBusBase):
 
 
 def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, apply_steer, CS, apply_angle, max_torque, angle_control):
+  from opendbc.car.hyundai.lx3_buttons import uses_lx3_authority
 
+  lx3_guard = uses_lx3_authority(CP)
   emergency_steering = False
   if CS.adrv_0x161 is not None:
     values = CS.adrv_0x161
@@ -95,7 +98,8 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, 
 
 
   ret = []
-  if CS.mdps is not None:
+  # On the LX3 safety profile Panda forwards the original MDPS frame.
+  if not lx3_guard and CS.mdps is not None:
     values = copy.copy(CS.mdps)
     #rx_counter = values.pop("COUNTER", None)
     if angle_control:
@@ -123,6 +127,12 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, 
 
       ret.append(packer.make_can_msg("STEER_TOUCH_2AF", CAN.CAM, values))
 
+  if emergency_steering and lx3_guard:
+    # The guarded MCU flushes lateral replacement queues on the real OEM
+    # emergency indication. Preserve the actual OEM source, not a host copy.
+    return ret
+
+  angle_active = lat_active if lx3_guard else CC.latActive
   if angle_control:
     if CS.lfa_alt is not None:
       values = copy.copy(CS.lfa_alt)
@@ -131,9 +141,9 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, 
         pass
       else:
         #values = {} #CS.lfa_alt
-        values["LKAS_ANGLE_ACTIVE"] = 2 if CC.latActive else 1
+        values["LKAS_ANGLE_ACTIVE"] = 2 if angle_active else 1
         values["LKAS_ANGLE_CMD"] = -apply_angle
-        values["LKAS_ANGLE_MAX_TORQUE"] = max_torque if CC.latActive else 0
+        values["LKAS_ANGLE_MAX_TORQUE"] = max_torque if angle_active else 0
       ret.append(packer.make_can_msg("LFA_ALT", CAN.ECAN, values, rx_counter = rx_counter))
 
     if CS.lfa is not None:
@@ -141,17 +151,22 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, 
       rx_counter = values.pop("COUNTER", None)
       if not emergency_steering:
         values["LKA_MODE"] = 0
-        values["LKA_ICON"] = 2 if CC.latActive else 1
         values["TORQUE_REQUEST"] = -1024  # apply_steer,
-        values["VALUE63"] = 0 # LKA_ASSIST
+        # Preserve the entire OEM lane warning (including hands-off and fault).
+        if not lx3_guard:
+          values["VALUE63"] = 0
         values["STEER_REQ"] = 0  # 1 if lat_active else 0,
         values["HAS_LANE_SAFETY"] = 0  # hide LKAS settings
-        values["LKA_ACTIVE"] = 3 if CC.latActive else 0  # this changes sometimes, 3 seems to indicate engaged
+        values["LKA_ACTIVE"] = 3 if angle_active else 0  # this changes sometimes, 3 seems to indicate engaged
         values["VALUE64"] = 0  #STEER_MODE, NEW_SIGNAL_2
         values["LKAS_ANGLE_CMD"] = -25.6 #-apply_angle,
         values["LKAS_ANGLE_ACTIVE"] = 0 #2 if lat_active else 1,
         values["LKAS_ANGLE_MAX_TORQUE"] = 0 #max_torque if lat_active else 0,
-        values["NEW_SIGNAL_1"] = 10
+        # Keep the camera's LX3 lane indication and status nibble even at startup.
+        # Their relationship to the vehicle settings menu is not established.
+        if not lx3_guard:
+          values["LKA_ICON"] = 2 if angle_active else 1
+          values["NEW_SIGNAL_1"] = 10
       ret.append(packer.make_can_msg("LFA", CAN.ECAN, values, rx_counter = rx_counter))
 
   elif CS.lfa is not None:
@@ -283,57 +298,64 @@ def create_acc_cancel(packer, CP, CAN, cruise_info_copy):
   return packer.make_can_msg("SCC_CONTROL", CAN.ECAN, values)
 
 def create_lfahda_cluster(packer, CS, CAN, long_active, lat_active):
+  from opendbc.car.hyundai.lx3_buttons import uses_lx3_authority
 
-
-  if CS.lfahda_cluster is not None:
-    values = copy.copy(CS.lfahda_cluster)
-    rx_counter = values.pop("COUNTER", None)
-  else:
+  if CS.lfahda_cluster is None:
     return []
-    values = {}
-    rx_counter = None
-    values["LFA_OptUsmSta"] = 2
-    values["HDA_OptUsmSta"] = 2
-  values["HDA_CntrlModSta"] = 2 if long_active else 0
-  values["HDA_LFA_SymSta"] = 2 if lat_active else 0
+  values = CS.lfahda_cluster.copy()
+  rx_counter = values.pop("COUNTER", None)
+  if not uses_lx3_authority(CS.CP):
+    values["HDA_CntrlModSta"] = 2 if long_active else 0
+    values["HDA_LFA_SymSta"] = 2 if lat_active else 0
   return [packer.make_can_msg("LFAHDA_CLUSTER", CAN.ECAN, values, rx_counter=rx_counter)]
 
+def _set_lane_icons(values, CP, lat_active, lat_enabled, hdp_active=False):
+  from opendbc.car.hyundai.lx3_buttons import uses_lx3_authority
+
+  # LFA and the OEM lane safety indication are independent on LX3. The
+  # incoming camera dictionary was copied before applying the HUD overlay.
+  values["LFA_ICON"] = 5 if hdp_active else 2 if lat_active else 1 if lat_enabled else 0
+  if not uses_lx3_authority(CP):
+    values["LKA_ICON"] = 4 if lat_active else 3 if lat_enabled else 0
+
+
 def create_lfa_icon_non_camera_scc(packer, CS, CAN, CC):
+  from opendbc.car.hyundai.lx3_buttons import uses_lx3_authority
+
   ret = []
   if CS.adrv_0x161 is not None:
     values = copy.copy(CS.adrv_0x161)
     rx_counter = values.pop("COUNTER", None)
 
-    lat_active = CC.latActive
-    lat_enabled = CS.out.latEnabled
+    _set_lane_icons(values, CS.CP, CC.latActive, CS.out.latEnabled)
 
-    values["LFA_ICON"] = 2 if lat_active else 1 if lat_enabled else 0
-    values["LKA_ICON"] = 4 if lat_active else 3 if lat_enabled else 0
+    if not uses_lx3_authority(CS.CP):
+      if values["ALERTS_2"] in [1, 2, 5, 6, 10, 21, 22]:
+        values["ALERTS_2"] = 0
+        values["DAW_ICON"] = 0
 
-    if values["ALERTS_2"] in [1, 2, 5, 6, 10, 21, 22]:
-      values["ALERTS_2"] = 0
-      values["DAW_ICON"] = 0
+      if values["ALERTS_1"] == 0:
+        values["SOUNDS_1"] = 0
+        values["SOUNDS_2"] = 0
+        values["SOUNDS_4"] = 0
 
-    if values["ALERTS_1"] == 0:
-      values["SOUNDS_1"] = 0
-      values["SOUNDS_2"] = 0
-      values["SOUNDS_4"] = 0
+      if values["ALERTS_3"] in [3, 4, 11, 12, 13, 14, 17, 19, 26, 7, 8, 9, 10]:
+        values["ALERTS_3"] = 0
+        values["SOUNDS_3"] = 0
 
-    if values["ALERTS_3"] in [3, 4, 11, 12, 13, 14, 17, 19, 26, 7, 8, 9, 10]:
-      values["ALERTS_3"] = 0
-      values["SOUNDS_3"] = 0
-
-    if values["ALERTS_5"] in [1, 2, 3, 4, 5]:
-      values["ALERTS_5"] = 0
+      if values["ALERTS_5"] in [1, 2, 3, 4, 5]:
+        values["ALERTS_5"] = 0
 
     ret.append(packer.make_can_msg("ADRV_0x161", CAN.ECAN, values, rx_counter=rx_counter))
   return ret
 
 def create_acc_control_scc2(packer, CAN, enabled, accel_last, accel, stopping, gas_override, set_speed, hud_control, hyundai_jerk, CS):
+  from opendbc.car.hyundai.lx3_buttons import uses_lx3_authority
 
   if CS.scc_control is None:
     return None
-  enabled = (enabled or CS.softHoldActive > 0) and CS.paddle_button_prev == 0
+  guarded = uses_lx3_authority(CS.CP)
+  enabled = (enabled or (CS.softHoldActive > 0 and not guarded)) and CS.paddle_button_prev == 0
 
   acc_mode = 0 if not enabled else (2 if gas_override else 1)
 
@@ -360,6 +382,8 @@ def create_acc_control_scc2(packer, CAN, enabled, accel_last, accel, stopping, g
   values["ACCMode"] = acc_mode
   values["MainMode_ACC"] = 1
   values["StopReq"] = 1 if stopping or CS.softHoldActive > 0 else 0  # 1: Stop control is required, 2: Not used, 3: Error Indicator
+  if guarded and (not enabled or gas_override or acc_mode != 1):
+    values["StopReq"] = 0
   values["aReqValue"] = a_val
   values["aReqRaw"] = a_raw
   values["VSetDis"] = set_speed
@@ -659,7 +683,7 @@ def _make_ccnc_values(values, CS, lat_active, frame, hud_control,
                      lane_line=True, corner_radar=True,
                      desire=0,
                      blink_pairs=None,
-                     blink_t=1.0):
+                     blink_t=1.0, preserve_corner_types=False):
   if lane_line:
     curvature = round(CS.out.steeringAngleDeg / 3)
     mag = min(abs(curvature), 15)
@@ -670,7 +694,7 @@ def _make_ccnc_values(values, CS, lat_active, frame, hud_control,
     if desire:
       _apply_lane_desire(values, desire)
 
-  if corner_radar:
+  if corner_radar and not preserve_corner_types:
     radar_all = [
       ('LF_DETECT', 'LF_DETECT_DISTANCE'),
       ('RF_DETECT', 'RF_DETECT_DISTANCE'),
@@ -684,11 +708,117 @@ def _make_ccnc_values(values, CS, lat_active, frame, hud_control,
     if blink_pairs:
       _apply_radar_blink(values, blink_pairs, frame, t=blink_t)
 
+
+class LX3SurroundDisplay:
+  """Previous stable radar occupancy display; not a vehicle classifier/control input.
+
+  Restore stationary/slow targets as requested while retaining freshness,
+  bounded geometry and one-second tracking. Walls can qualify as occupancy.
+  Missing/stale packets and reused slots clear history instead of holding icons.
+  """
+  def __init__(self):
+    self.tracks = {}
+    self.last_stamp = 0
+    self.objects = {}
+    self.reason = 'off'
+
+  def clear(self, reason):
+    self.tracks = {}
+    self.last_stamp = 0
+    self.objects = {}
+    self.reason = reason
+    return {}
+
+  @staticmethod
+  def eligible(lead, side, model=None):
+    # A display-only occupancy test, shared by the actual-echo overlay. Model
+    # lane classification is deliberately not an extra visibility condition.
+    sign = 1 if side == 0 else -1
+    return (lead.status and lead.radar and lead.radarTrackId >= 0 and
+            all(math.isfinite(v) for v in (lead.dRel, lead.yRel, lead.dPath, lead.vRel, lead.vLead, lead.vLat)) and
+            .5 < lead.dRel < 50 and 2 < lead.yRel*sign < 5 and 2 < lead.dPath*sign < 5 and
+            abs(lead.yRel-lead.dPath) < .75 and lead.vLead >= -1. and abs(lead.vLat) < 1.)
+
+  def update(self, context, now_ns, enabled, *, model=None):
+    if not enabled:
+      return self.clear('off_or_invalid_can')
+    if context is None:
+      return self.clear('missing_context')
+    radar, stamp = context
+    if not 0 < stamp <= now_ns or now_ns - stamp > 200_000_000:
+      return self.clear('stale_radar')
+    if any(radar.radarErrors.to_dict().values()):
+      return self.clear('radar_error')
+    if stamp < self.last_stamp:
+      return self.clear('clock_reversed')
+    if stamp == self.last_stamp:
+      return dict(self.objects)
+    current, objects = {}, {}
+    duplicate_ids = set()
+    seen_ids = set()
+    candidates = []
+    for side, leads in enumerate((radar.leadsLeft, radar.leadsRight)):
+      sign = 1 if side == 0 else -1
+      for index, lead in enumerate(leads):
+        if index >= 16:
+          break
+        if not self.eligible(lead, side, model):
+          continue
+        slot = int(lead.radarTrackId)
+        if slot in seen_ids:
+          duplicate_ids.add(slot)
+        seen_ids.add(slot)
+        candidates.append((side, slot, lead))
+    for side, slot, lead in candidates:
+      if slot in duplicate_ids:
+        continue
+      key = side, slot
+      since = stamp
+      previous = self.tracks.get(key)
+      if previous:
+        old_stamp, old_since, old_d, old_y, old_v = previous
+        dt = (stamp - old_stamp) / 1e9
+        if (0 < dt <= .2 and abs(lead.dRel - old_d - lead.vRel * dt) < 1.5 and
+            abs(lead.yRel - old_y) < .5 and abs(lead.vLead - old_v) < 5):
+          since = old_since
+      current[key] = stamp, since, lead.dRel, lead.yRel, lead.vLead
+      if stamp - since >= 1_000_000_000:
+        name = 'LF' if side == 0 else 'RF'
+        if name not in objects or lead.dRel < objects[name][0]:
+          objects[name] = float(lead.dRel), abs(float(lead.yRel))
+    self.tracks, self.objects, self.last_stamp = current, objects, stamp
+    self.reason = 'visible' if objects else 'tracking_or_no_target'
+    return dict(objects)
+
+
+def _apply_lx3_surround_display(values, CS, objects):
+  # Stable radar occupancy is unclassified; use a generic box type, not a car.
+  # Both OEM formats have first refusal. A hidden object with nonzero geometry
+  # is not an empty slot. Fill only LF/RF, never front lead, rear, state or faults.
+  sources = (CS.adrv_0x1ea, CS.ccnc_0x162)
+  if any(source is None for source in sources):
+    return
+  for side in ('LF', 'RF'):
+    candidate = objects.get(side)
+    names = [side + suffix for suffix in ('_DETECT', '_DETECT_DISTANCE', '_DETECT_LATERAL')]
+    if candidate is None or not all(name in values for name in names):
+      continue
+    if any(any(name not in source or source[name] != 0 for name in names) for source in sources):
+      continue
+    distance, lateral = candidate
+    if not (math.isfinite(distance) and math.isfinite(lateral) and .5 < distance < 50 and 2 < lateral < 5):
+      continue
+    values.update({names[0]: 1, names[1]: distance, names[2]: lateral})
+
+
 def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
                          disp_angle, left_lane_warning, right_lane_warning,
-                         enable_corner_radar, stopping, canfd_debug):
+                         enable_corner_radar, stopping, canfd_debug, notification_vibrate=False, surround_objects=None):
+  from opendbc.car.hyundai.lx3_buttons import uses_lx3_authority
+
   ret = []
 
+  lx3_guard = uses_lx3_authority(CP)
   md = CS.modelV2
   if not hasattr(create_ccnc_messages, '_lane_line_check') or frame % 100 == 0:
     create_ccnc_messages._lane_line_check = Params().get_int("LaneLineCheck")
@@ -710,8 +840,11 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
       if CS.cruise_buttons_msg is not None:
         values = copy.copy(CS.cruise_buttons_msg)
 
-        if  HDA_LFA_SymSta == 0 and 0 < frame % 200 < 12:
-          values["LFA_BTN"] = 1
+        if HDA_LFA_SymSta == 0 and 0 < frame % 200 < 12:
+          # A cluster symbol cannot establish the driver's intention.
+          # For guarded LX3, leave the received button field untouched.
+          if not lx3_guard:
+            values["LFA_BTN"] = 1
 
         if CC.enabled:
           if not CS.MainMode_ACC:
@@ -770,32 +903,32 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
         values["CAR_CIRCLE"] = 2 if hdp_active else 1 if cruise_enabled else 0
 
         values["NAV_ICON"] = 2 if nav_active and cruise_enabled else 1 if main_enabled and nav_active else 0
-        values["HDA_ICON"] = 5 if hdp_active else 2 if cruise_enabled else 1 if main_enabled else 0
-        values["LFA_ICON"] = 5 if hdp_active else 2 if lat_active else 1 if lat_enabled else 0
-        values["LKA_ICON"] = 4 if lat_active else 3 if lat_enabled else 0
-        values["FCA_ALT_ICON"] = 0
+        _set_lane_icons(values, CP, lat_active, lat_enabled, hdp_active)
+        # OP longitudinal engagement is not an OEM HDA activation. Keep
+        # HDA mode, icon, original safety indications and chimes together.
+        if not lx3_guard:
+          values["HDA_ICON"] = 5 if hdp_active else 2 if cruise_enabled else 1 if main_enabled else 0
+          values["FCA_ALT_ICON"] = 0
+          if values["ALERTS_2"] in [1, 2, 5, 6, 10, 21, 22]:
+            values["ALERTS_2"] = 0
+            values["DAW_ICON"] = 0
 
-        if values["ALERTS_2"] in [1, 2, 5, 6, 10, 21, 22]:
-          values["ALERTS_2"] = 0
-          values["DAW_ICON"] = 0
+          if values["ALERTS_1"] == 0: # alerts가 있으면 사운드도 같이 나옴
+            values["SOUNDS_1"] = 0
+            values["SOUNDS_2"] = 0
+            values["SOUNDS_4"] = 0
 
-        if values["ALERTS_1"] == 0: # alerts가 있으면 사운드도 같이 나옴
-          values["SOUNDS_1"] = 0
-          values["SOUNDS_2"] = 0
-          values["SOUNDS_4"] = 0
+          if values["ALERTS_3"] in [3, 4, 11, 12, 13, 14, 17, 19, 20, 26, 27, 28, 7, 8, 9, 10]: # hide gap distance msg.(11,12,13,14), lanechange(19,20,27, 28)
+            values["ALERTS_3"] = 0
+            values["SOUNDS_3"] = 0
 
-        if values["ALERTS_3"] in [3, 4, 11, 12, 13, 14, 17, 19, 20, 26, 27, 28, 7, 8, 9, 10]: # hide gap distance msg.(11,12,13,14), lanechange(19,20,27, 28)
-          values["ALERTS_3"] = 0
-          values["SOUNDS_3"] = 0
+          if values["ALERTS_5"] in [1, 2, 3, 4, 5]:
+            values["ALERTS_5"] = 0
 
-        if values["ALERTS_5"] in [1, 2, 3, 4, 5]:
-          values["ALERTS_5"] = 0
+          if values["ALERTS_5"] in [11] and CS.softHoldActive == 0:
+            values["ALERTS_5"] = 0
 
-        if values["ALERTS_5"] in [11] and CS.softHoldActive == 0:
-          values["ALERTS_5"] = 0
-
-        # curvature 표시(0x161쪽 기존 로직 유지)
-        _suppress_trailer_mode_warning(values, CS)
+          _suppress_trailer_mode_warning(values, CS)
 
         curvature = round(CS.out.steeringAngleDeg / 3)
         values["LANELINE_CURVATURE"] = (min(abs(curvature), 15) + (-1 if curvature < 0 else 0)) if lat_active else 0
@@ -864,9 +997,13 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
           # 기존대로 LR/RR만 깜빡임
           blink_pairs=[('LR_DETECT', 'LR_DETECT_DISTANCE'),
                        ('RR_DETECT', 'RR_DETECT_DISTANCE')],
-          blink_t=1.0
+          blink_t=1.0,
+          # Keep hidden code4 and hidden rear geometry hidden on this LX3.
+          preserve_corner_types=CP.carFingerprint == 'HYUNDAI_PALISADE_LX3_HEV',
         )
 
+        if CP.carFingerprint == 'HYUNDAI_PALISADE_LX3_HEV' and enable_corner_radar > 0:
+          _apply_lx3_surround_display(values, CS, surround_objects or {})
         ret.append(packer.make_can_msg("ADRV_0x1ea", CAN.ECAN, values, rx_counter = rx_counter))
 
       if CS.ccnc_0x162 is not None:
@@ -885,16 +1022,24 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
           # 필요하면 162도 깜빡임 적용(원래 코드처럼 LR/RR만)
           blink_pairs=[('LR_DETECT', 'LR_DETECT_DISTANCE'),
                        ('RR_DETECT', 'RR_DETECT_DISTANCE')],
-          blink_t=1.0
+          blink_t=1.0,
+          # CCNC 0x162 has 5-bit object classes, unlike 0x1EA's 3-bit
+          # visibility enums. Keep actual types and source emphasis.
+          preserve_corner_types=CP.carFingerprint == 'HYUNDAI_PALISADE_LX3_HEV',
         )
 
         if (left_lane_warning and not CS.out.leftBlinker) or (right_lane_warning and not CS.out.rightBlinker):
           values["VIBRATE"] = 1
+        if notification_vibrate:
+          if lx3_guard:
+            values['VIBRATE'] = 1
 
-        if canfd_debug > 0:
+        if canfd_debug > 0 and not lx3_guard:
           values["FAULT_LSS"] = 0
           values["FAULT_DAS"] = 0
 
+        if CP.carFingerprint == 'HYUNDAI_PALISADE_LX3_HEV' and enable_corner_radar > 0:
+          _apply_lx3_surround_display(values, CS, surround_objects or {})
         ret.append(packer.make_can_msg("CCNC_0x162", CAN.ECAN, values))
 
     # --- NEW_MSG_4B9 (corner radar keep-alive?) ---

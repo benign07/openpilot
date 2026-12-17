@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import math
+import time
 import numpy as np
 
 import cereal.messaging as messaging
@@ -15,6 +16,10 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
+from openpilot.selfdrive.controls.lib.approach_comfort import (ApproachComfort, ApproachSettings, apply_approach_ceiling,
+                                                            LongitudinalEvidence, traffic_ceiling_comparison,
+                                                            DrivingPreferences, LaunchFollow)
+from openpilot.selfdrive.controls.lib.flexible_gap import FlexibleGapSettings
 
 
 LON_MPC_STEP = 0.2  # first step is 0.2s
@@ -108,6 +113,16 @@ class LongitudinalPlanner:
     self.v_cruise_kph = 0.0
 
     self.params = Params()
+    self.approach = ApproachComfort(dt)
+    self.driving_preferences = DrivingPreferences()
+    self.drive_settings = self.driving_preferences.values.copy()
+    self.launch_follow = LaunchFollow(dt)
+    self.approach_settings = ApproachSettings()
+    self.flex_gap_settings = FlexibleGapSettings()
+    self.approach_param_time = 1.0
+    self.approach_supported = str(CP.carFingerprint) == 'HYUNDAI_PALISADE_LX3_HEV'
+    self.long_evidence = LongitudinalEvidence(self.approach_supported)
+    self.long_evidence_pending = None
 
   @staticmethod
   def parse_model(model_msg):
@@ -130,6 +145,12 @@ class LongitudinalPlanner:
     return x, v, a, j, throttle_prob
 
   def update(self, sm, carrot):
+    self.approach_param_time += self.dt
+    if self.approach_supported and self.approach_param_time >= 1.0:
+      self.approach_param_time = 0.0
+      self.approach_settings = ApproachSettings.read(self.params)
+      self.flex_gap_settings = FlexibleGapSettings.read(self.params)
+      self.drive_settings = self.driving_preferences.read()
     self.mpc.mode = 'blended' if sm['selfdriveState'].experimentalMode else 'acc'
 
     if len(sm['carControl'].orientationNED) == 3:
@@ -172,6 +193,9 @@ class LongitudinalPlanner:
       accel_limits = [ACCEL_MIN, ACCEL_MAX]
       accel_limits_turns = [ACCEL_MIN, ACCEL_MAX]
 
+    # The low-speed turn limiter aliases accel_limits. Save the evidence value
+    # before any approach/turn array can be overwritten; this is not a limit.
+    evidence_table_maximum = float(accel_limits[1])
     if reset_state:
       self.v_desired_filter.x = v_ego
       # Clip aEgo to cruise limits to prevent large accelerations when becoming active
@@ -213,10 +237,92 @@ class LongitudinalPlanner:
     accel_limits_turns[0] = min(accel_limits_turns[0], self.a_desired + 0.05)
     accel_limits_turns[1] = max(accel_limits_turns[1], self.a_desired - 0.05)
 
-    self.mpc.set_weights(prev_accel_constraint, personality=sm['selfdriveState'].personality, jerk_factor = carrot.jerk_factor_apply, a_change_cost_starting = carrot.aChangeCostStarting)
+    approach_eligible = (
+        self.approach_supported and self.CP.openpilotLongitudinalControl
+        and self.mpc.mode == 'acc' and not reset_state
+        and not sm['carState'].gasPressed and not sm['carState'].brakePressed
+        and not force_slow_decel and str(sm['modelV2'].meta.laneChangeState) not in ('laneChangeStarting', 'laneChangeFinishing')
+        and sm.valid['radarState'] and sm.alive['radarState']
+        and sm.valid['carState'] and sm.alive['carState']
+        and sm.valid['modelV2'] and sm.alive['modelV2']
+        and abs(int(sm.logMonoTime['modelV2']) - int(sm.logMonoTime['radarState'])) <= 200_000_000
+      )
+    # Preserve the actual pre-helper values, rather than reconstructing them
+    # from asynchronous published trajectories on the PC.
+    evidence_maximum = float(accel_limits_turns[1])
+    evidence_base_tf = float(max(0.3, carrot.t_follow_last))
+    approach_request = self.approach.update(
+      self.approach_settings, (sm['radarState'].leadOne, sm['radarState'].leadTwo),
+      eligible=approach_eligible,
+      v_ego=v_ego, a_ego=sm['carState'].aEgo,
+      # Use the last applied base gap; MPC refreshes it later in this cycle.
+      base_tf=max(0.3, carrot.t_follow_last), stop_distance=carrot.stop_distance,
+      maximum_accel=accel_limits_turns[1], comfort_brake=carrot.comfort_brake,
+      cruise_speed=v_cruise, planned_accel=self.a_desired,
+    )
+    now_ns = time.monotonic_ns()
+    speed_gap_eligible = (approach_eligible and sm['carControl'].longActive and sm['carState'].canValid
+                         and not sm['carState'].canTimeout
+                         and all(0 <= now_ns-int(sm.logMonoTime[k]) <= 200_000_000
+                                 for k in ('carState', 'carControl', 'radarState', 'modelV2')))
+    launch_eligible = (approach_eligible and sm['carControl'].longActive and sm['carState'].canValid
+                       and not sm['carState'].canTimeout and self.allow_throttle
+                       and all(0 <= now_ns-int(sm.logMonoTime[k]) <= 200_000_000
+                               for k in ('carState', 'carControl', 'radarState', 'modelV2')))
+    launch_table_maximum = self.launch_follow.update(
+      self.drive_settings['LaunchFollowStrength'], sm['radarState'], stamp_ns=int(sm.logMonoTime['radarState']),
+      eligible=launch_eligible, should_stop=self.output_should_stop, v_ego=v_ego,
+      desired_distance=carrot.stop_distance+v_ego*max(0.3, carrot.t_follow_last),
+      table_max=evidence_table_maximum,
+      approach_active=(approach_request.accel_ceiling is not None or
+                       self.approach.coast_weight > 0.0 or self.approach.traffic_weight > 0.0
+                       or approach_request.extra_tf > 0.0 or approach_request.jerk_factor > 1.0))
+    if launch_table_maximum > evidence_table_maximum:
+      # Optional capability still passes through the stock turn limiter and
+      # feasibility clamp. Never multiply the potentially aliased limit list.
+      launch_turn = limit_accel_in_turns(v_ego, curvature_future, [accel_limits[0], launch_table_maximum], a_lat_max)[1]
+      accel_limits_turns[1] = max(launch_turn, self.a_desired-0.05)
+      evidence_maximum = float(accel_limits_turns[1])
+    accel_limits_turns[1] = apply_approach_ceiling(accel_limits_turns[1], self.a_desired, approach_request, self.dt)
+
+    evidence_due = False
+    evidence_comparison = None
+    self.mpc.evidence_requested = False
+    try:
+      evidence_due = self.long_evidence.due(v_ego < 6. or self.approach.coast_weight > 0. or sm['carState'].aEgo < -.1)
+      if evidence_due:
+        evidence_comparison = traffic_ceiling_comparison(self.approach, self.approach_settings, evidence_maximum, self.a_desired, self.dt)
+        self.mpc.evidence_requested = (evidence_comparison['30']['applied_ceiling'] != evidence_comparison['40']['applied_ceiling']
+                                       or self.long_evidence.cycle % 20 == 0)
+    except Exception as exc:
+      evidence_due = False
+      self.mpc.evidence_requested = False
+      self.long_evidence.note_error(exc)
+
+    self.mpc.set_weights(prev_accel_constraint, personality=sm['selfdriveState'].personality, jerk_factor = carrot.jerk_factor_apply * approach_request.jerk_factor, a_change_cost_starting = carrot.aChangeCostStarting)
     self.mpc.set_accel_limits(accel_limits_turns[0], accel_limits_turns[1])
     self.mpc.set_cur_state(self.v_desired_filter.x, self.a_desired)
-    self.mpc.update(carrot, reset_state, sm['radarState'], v_cruise, x, v, a, j, personality=sm['selfdriveState'].personality)
+    self.mpc.update(carrot, reset_state, sm['radarState'], v_cruise, x, v, a, j,
+                    personality=sm['selfdriveState'].personality, approach_extra_tf=approach_request.extra_tf,
+                    flex_gap_settings=self.flex_gap_settings,
+                    flex_gap_eligible=approach_eligible and self.approach_settings.enabled,
+                    observed_a_ego=sm['carState'].aEgo,
+                    flex_gap_gentle_stop=self.approach_settings.smooth > 0,
+                    speed_gap_eligible=speed_gap_eligible)
+
+    # Passive UI telemetry, carried by the next lateralPlan from the shared
+    # CarrotPlanner object. It is never read by the control calculation.
+    comfort_mask = 0
+    if (self.approach_supported and self.approach_settings.enabled and approach_eligible
+        and sm['carControl'].longActive and self.mpc.mode == 'acc' and not reset_state):
+      if (max(0.0, accel_limits_turns[1]) < max(0.0, evidence_maximum)-1e-5
+          and max(0.0, self.mpc.max_a) >= max(0.0, accel_limits_turns[1])-1e-5):
+        comfort_mask |= 1  # The approach ceiling, not a stricter flex limit, binds.
+      if self.mpc.approach_margin_applied_m > 1e-5:
+        comfort_mask |= 2
+      if approach_request.jerk_factor > 1.00001 and carrot.jerk_factor_apply > 0.0:
+        comfort_mask |= 4
+    carrot.lx3_comfort_ui = (time.monotonic_ns(), comfort_mask)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
@@ -259,6 +365,65 @@ class LongitudinalPlanner:
     self.output_v_target_now = output_v_target_now
     self.output_j_target_now = self.j_desired_trajectory[0]
 
+    self.long_evidence_pending = None
+    if evidence_due:
+      try:
+        snapshot_started = time.perf_counter_ns()
+        self.long_evidence_pending = {
+        'model_mono_ns': int(sm.logMonoTime['modelV2']), 'dt': float(self.dt),
+        'model_frame_id': int(sm['modelV2'].frameId), 'model_timestamp_eof_ns': int(sm['modelV2'].timestampEof),
+        'services': {k: {'mono_ns': int(sm.logMonoTime[k]), 'valid': bool(sm.valid[k]), 'alive': bool(sm.alive[k])}
+                     for k in ('carState', 'controlsState', 'carControl', 'radarState', 'modelV2', 'selfdriveState')},
+        'settings': {**vars(self.approach_settings), 'mode': int(carrot.myDrivingMode.value),
+                     'speed_gap_ratio_at_100_kph': .90 if self.approach_supported else 1.0,
+                     'speed_gap_eligible': bool(speed_gap_eligible),
+                     'speed_gap_reduction_m': float(self.mpc.speed_gap_reduction_m),
+                     'personality': str(sm['selfdriveState'].personality),
+                     'accel_table': [float(getattr(carrot, 'cruiseMaxVals'+str(i))) for i in range(7)],
+                     'stop_distance': float(carrot.stop_distance), 'starting_cost': float(carrot.aChangeCostStarting),
+                     'time_gaps': [float(getattr(carrot, 'tFollowGap'+str(i))) for i in range(1, 5)],
+                     'flexible_enabled': bool(self.flex_gap_settings.enabled), 'flexible_minimum': int(self.flex_gap_settings.minimum_ratio),
+                     'driving_preferences': dict(self.drive_settings)},
+        'state': {'v_ego': float(v_ego), 'a_ego': float(sm['carState'].aEgo),
+                  'planner_mode':str(self.mpc.mode),'fcw':bool(self.fcw),'planned_accel':float(self.a_desired),
+                  'standstill': bool(sm['carState'].standstill), 'cruise_standstill': bool(sm['carState'].cruiseState.standstill),
+                  'soft_hold': bool(carrot.soft_hold_active), 'brake': bool(sm['carState'].brakePressed),
+                  'gas': bool(sm['carState'].gasPressed), 'long_active': bool(sm['carControl'].longActive),
+                  'long_control_state': str(sm['controlsState'].longControlState), 'reset_state': bool(reset_state),
+                  'force_decel': bool(force_slow_decel), 'approach_eligible': bool(approach_eligible),
+                  'lat_active': bool(sm['carControl'].latActive), 'steering_pressed': bool(sm['carState'].steeringPressed),
+                  'left_blinker': bool(sm['carState'].leftBlinker), 'right_blinker': bool(sm['carState'].rightBlinker),
+                  'can_valid': bool(sm['carState'].canValid), 'can_timeout': bool(sm['carState'].canTimeout),
+                  'previous_command': float(sm['carControl'].actuators.accel)},
+        'lateral': {'lane_y0': [float(line.y[0]) if len(line.y) else None for line in sm['modelV2'].laneLines],
+                    'lane_x0': [float(line.x[0]) if len(line.x) else None for line in sm['modelV2'].laneLines],
+                    'lane_probs': list(sm['modelV2'].laneLineProbs)},
+        'leads': [lead.to_dict() for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo)],
+        'bounds': {'table_max': evidence_table_maximum, 'before_approach': evidence_maximum,
+                   'launch_table_max': float(launch_table_maximum), 'launch_extra': float(self.launch_follow.extra),
+                   'launch_reason': self.launch_follow.reason,
+                   'after_approach': float(accel_limits_turns[1]), 'mpc_max': float(self.mpc.max_a),
+                   'cruise_min': float(accel_limits_turns[0]), 'a_desired_before': float(a_prev),
+                   'base_tf_before': evidence_base_tf, 'jerk_factor': float(carrot.jerk_factor_apply),
+                   'coast_weight': float(self.approach.coast_weight), 'traffic_weight': float(self.approach.traffic_weight),
+                   'request_ceiling': approach_request.accel_ceiling,
+                   'extra_tf': float(approach_request.extra_tf), 'jerk_multiplier': float(approach_request.jerk_factor)},
+        'comparison': evidence_comparison, 'actual_arm': int(self.approach_settings.traffic),
+        'output': {'should_stop': bool(self.output_should_stop), 'a_target': float(self.output_a_target),
+                   'source': str(self.mpc.source), 'v_target': float(self.output_v_target_now),
+                   'actuator_delay': float(longitudinalActuatorDelay), 'v_ego_stopping': float(vEgoStopping),
+                   'stop_decision':{'contract':2,'update_mono_ns':int(now_ns),
+                     'v_at_action':float(np.interp(action_t,CONTROL_N_T_IDX,self.v_desired_trajectory)),
+                     'v_at_action_plus_1s':float(np.interp(action_t+1.,CONTROL_N_T_IDX,self.v_desired_trajectory)),
+                     'mpc_should_stop':bool(output_should_stop_mpc),'e2e_should_stop':bool(output_should_stop_e2e)}},
+        'problem': self.mpc.evidence_problem,
+        }
+        self.long_evidence_pending['snapshot_us'] = (time.perf_counter_ns() - snapshot_started) / 1000.
+      except Exception as exc:
+        self.long_evidence.note_error(exc)
+    if self.long_evidence.last_error and self.long_evidence_pending is None and self.long_evidence.cycle % 20 == 0:
+      self.long_evidence_pending = {'record_type': 'producer_error', 'last_error': self.long_evidence.last_error}
+
   def publish(self, sm, pm, carrot):
     plan_send = messaging.new_message('longitudinalPlan')
 
@@ -266,7 +431,7 @@ class LongitudinalPlanner:
 
     longitudinalPlan = plan_send.longitudinalPlan
     longitudinalPlan.modelMonoTime = sm.logMonoTime['modelV2']
-    longitudinalPlan.processingDelay = (plan_send.logMonoTime / 1e9) - sm.logMonoTime['modelV2']
+    longitudinalPlan.processingDelay = (plan_send.logMonoTime - sm.logMonoTime['modelV2']) / 1e9
     longitudinalPlan.solverExecutionTime = self.mpc.solve_time
 
     longitudinalPlan.speeds = self.v_desired_trajectory.tolist()
@@ -293,3 +458,8 @@ class LongitudinalPlanner:
     longitudinalPlan.myDrivingMode = carrot.myDrivingMode.value
 
     pm.send('longitudinalPlan', plan_send)
+    # Normal plan publication precedes diagnostics; its transport is unchanged.
+    pending = self.long_evidence_pending
+    self.long_evidence_pending = None
+    if pending is not None:
+      self.long_evidence.emit(lambda: {**pending, 'plan_mono_ns': int(plan_send.logMonoTime)}, cloudlog.debug)

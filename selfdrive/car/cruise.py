@@ -5,6 +5,10 @@ from cereal import car
 from openpilot.common.constants import CV
 
 from opendbc.car import structs
+from opendbc.car.hyundai.lx3_buttons import uses_lx3_authority
+from openpilot.selfdrive.car.lx3_authority import reconcile_lateral, verified, STATUS_MAX_NS
+from openpilot.selfdrive.controls.lib.approach_comfort import CruiseButtonPreferences
+import time
 GearShifter = structs.CarState.GearShifter
 
 
@@ -149,6 +153,16 @@ from openpilot.common.params import Params
 class VCruiseCarrot:
   def __init__(self, CP):
     self.CP = CP
+    self.lx3_authority = uses_lx3_authority(CP)
+    self.lx3_lat_key = self.lx3_long_key = 0
+    self.lx3_lat_time = self.lx3_long_time = 0
+    self.lx3_auto_until = 0
+    self.lx3_remote_cycle = False
+    self.lx3_lat_was_allowed = False
+    self.lx3_lateral_refused = False
+    self.lx3_main_keep_lateral = None
+    self.lx3_auto_blocked = False
+    self.lx3_auto_pending = None
     self.frame = 0
     self.params_memory = Params("/dev/shm/params")
     self.params = Params()
@@ -170,6 +184,9 @@ class VCruiseCarrot:
     self._cruise_speed_unit = 10
     self._cruise_speed_unit_basic = 1
     self._cruise_button_mode = 2
+    self._start_current_speed = self.params.get_bool('CruiseStartCurrentSpeed')
+    self._button_preferences = CruiseButtonPreferences()
+    self._keep_lateral_on_cruise_off = False
     self._cancel_button_mode = 0
     self._lfa_button_mode = 0
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
@@ -187,6 +204,10 @@ class VCruiseCarrot:
     self._pause_auto_speed_up = False
     self._activate_cruise = 0
     self._lat_enabled = self.params.get_int("AutoEngage") > 0
+    if self.lx3_authority:
+      # A boot preference is not a physical permission grant. The first LFA
+      # press must turn assistance on, rather than turn a latent boot flag off.
+      self._lat_enabled = False
     self._v_cruise_kph_at_brake = 0
     self.cruise_state_available_last = False
 
@@ -264,6 +285,8 @@ class VCruiseCarrot:
       self._cruise_speed_unit_basic = self.params.get_int("CruiseSpeedUnitBasic")
       self._paddle_mode = self.params.get_int("PaddleMode")
       self._cruise_button_mode = self.params.get_int("CruiseButtonMode")
+      self._start_current_speed = self.params.get_bool('CruiseStartCurrentSpeed')
+      self._keep_lateral_on_cruise_off = bool(self._button_preferences.read()['CruiseOffKeepLateral'])
       self._cancel_button_mode = self.params.get_int("CancelButtonMode")
       self._lfa_button_mode = self.params.get_int("LfaButtonMode")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
@@ -283,6 +306,11 @@ class VCruiseCarrot:
       self._cruise_speed_table = [cruiseSpeed1, cruiseSpeed2, cruiseSpeed3, cruiseSpeed4, cruiseSpeed5]
 
   def update_v_cruise(self, CS, sm, is_metric):
+    self.lx3_remote_cycle = False
+    self.lx3_lateral_refused = False
+    if self.lx3_authority:
+      self._update_lx3_main_latch(CS, time.monotonic_ns())
+      reconcile_lateral(self, CS, self.params.get_bool('AlwaysLateral'), time.monotonic_ns())
     self._add_log("")
     self.update_params(is_metric)
     self.frame += 1
@@ -292,6 +320,38 @@ class VCruiseCarrot:
       self.autoCruiseControl_cancel_timer = max(0, self.autoCruiseControl_cancel_timer - 1)
 
     CC = sm['carControl']
+    if self.lx3_authority:
+      physical_enable = any(b.physical and not b.pressed and b.type in
+        (ButtonType.accelCruise, ButtonType.decelCruise, ButtonType.mainCruise) for b in CS.buttonEvents)
+      if physical_enable:
+        self.lx3_auto_pending = None
+        self.lx3_auto_until = 0
+        if not CC.enabled:
+          self._soft_hold_active = 0
+      if CC.lx3Authority.lateralRefused and self._lat_enabled:
+        self._lat_enabled = False
+        self.lx3_lat_key = self.lx3_lat_time = 0
+        self.lx3_lateral_refused = True
+      pending = self.lx3_auto_pending
+      if CC.enabled:
+        if pending and pending[2] and not (CS.brakePressed or CS.gasPressed):
+          self._soft_hold_active = 2
+        self.lx3_auto_pending = None
+        self.lx3_auto_blocked = False
+      elif CS.brakePressed or CS.gasPressed:
+        self.lx3_auto_pending = None
+      elif CC.lx3Authority.refuseLong:
+        if pending:
+          self._cruise_ready = pending[1]
+        # A refused hold is not a held vehicle. In particular it must not
+        # turn a subsequent physical SET into Carrot's "leave hold" cancel.
+        self._soft_hold_active = 0
+        self.lx3_auto_pending = None
+        self.lx3_auto_until = 0
+        self.lx3_auto_blocked = True
+      self.lx3_long_armed = bool(CS.lx3Authority.armed & 2)
+      self.lx3_arm_status_valid = (verified(CS.lx3Authority) and
+        0 <= time.monotonic_ns() - CS.lx3Authority.statusMonoTime <= STATUS_MAX_NS)
     if sm.alive['carrotMan']:
       carrot_man = sm['carrotMan']
       self.nRoadLimitSpeed = carrot_man.nRoadLimitSpeed
@@ -318,7 +378,14 @@ class VCruiseCarrot:
     self._cancel_timer = max(0, self._cancel_timer - 1)
 
     #self.events = []
-    self.v_ego_kph_set = int(CS.vEgoCluster * CV.MS_TO_KPH + 0.5)
+    # Preserve normal legacy button/auto-cruise speed calculations. The new
+    # plausibility-filtered value belongs only to the accepted engagement edge.
+    cluster_kph = CS.vEgoCluster * CV.MS_TO_KPH
+    if self.lx3_authority and self._start_current_speed and not math.isfinite(cluster_kph):
+      measured_kph = CS.vEgo * CV.MS_TO_KPH
+      self.v_ego_kph_set = int(max(0., measured_kph) + .5) if math.isfinite(measured_kph) else 0
+    else:
+      self.v_ego_kph_set = int(cluster_kph + .5)
     self._activate_cruise = 0
     self._prepare_brake_gas(CS, CC)
     if CC.enabled:
@@ -327,13 +394,14 @@ class VCruiseCarrot:
 
     if self._activate_cruise > 0:
       #self.events.append(EventName.buttonEnable)
-      self._cruise_ready = False
+      if not self.lx3_authority or CC.enabled:
+        self._cruise_ready = False
     elif self._activate_cruise < 0:
       #self.events.append(EventName.buttonCancel)
       self._cruise_ready = True if self._activate_cruise == -2 else False
 
     if CS.cruiseState.available:
-      if not self.cruise_state_available_last:
+      if not self.cruise_state_available_last and not self.lx3_authority:
         self._lat_enabled = True
         v_cruise_kph = self.v_ego_kph_set
       if not self.CP.pcmCruise:
@@ -353,8 +421,91 @@ class VCruiseCarrot:
       #if self.cruise_state_available_last: # 최초 한번이라도 cruiseState.available이 True였다면
       #  self._lat_enabled = False
 
+    # Use the current CAN state at the accepted engagement edge, rather than
+    # the earlier press or CarD's previous-state initialize callback. An LFA
+    # grant or normal stop/go while still enabled must not reset the set speed.
+    start_speed_kph = self._current_start_speed(CS) if self.lx3_authority and self._start_current_speed else None
+    if (self.lx3_authority and self._start_current_speed and self.CP.openpilotLongitudinalControl
+        and not self.CP.pcmCruise and CC.enabled and not self.enabled_last
+        and CS.canValid and not CS.canTimeout and start_speed_kph is not None):
+      self.v_cruise_kph = float(np.clip(int(start_speed_kph + .5), self._cruise_speed_min, self._cruise_speed_max))
+      self.v_cruise_cluster_kph = self.v_cruise_kph
+      self._v_cruise_kph_at_brake = 0
+      self.carrot_cruise_active = False
+      self._pause_auto_speed_up = True  # Same initial speed intent as SET.
+      self._add_log(f'{self.v_cruise_kph:.0f} Cruise start at current speed')
+
     self.cruise_state_available_last = CS.cruiseState.available
     self.enabled_last = CC.enabled
+    if self.lx3_authority:
+      for b in CS.buttonEvents:
+        if not b.physical or b.pressed:
+          continue
+        if b.type == ButtonType.mainCruise:
+          self._handle_lx3_main_release(CS, b)
+        elif b.type in (ButtonType.accelCruise, ButtonType.decelCruise):
+          self.lx3_long_key, self.lx3_long_time = b.physicalKey, b.observedMonoTime
+          if self._lat_enabled and CS.lx3Authority.armed & 1:
+            self.lx3_lat_key, self.lx3_lat_time = b.physicalKey, b.observedMonoTime
+      if self._cruise_cancel_state:
+        self.lx3_auto_until = 0
+      reconcile_lateral(self, CS, self.params.get_bool('AlwaysLateral'), time.monotonic_ns())
+
+  def _handle_lx3_main_release(self, CS, button):
+    # The caller accepts only this cycle's real MAIN release. Native MAIN
+    # revokes old grants and offers a new physical pending event. A retained
+    # request cites that new event and earns normal LAT permission again;
+    # actuator output never continues with the revoked generation.
+    available = bool(CS.cruiseState.available)
+    latch = self.lx3_main_keep_lateral
+    keep = (self._keep_lateral_on_cruise_off and latch is not None and self._lat_enabled and
+            CS.lx3Authority.epoch == latch[0] and 0 <= button.observedMonoTime-latch[2] < 2_000_000_000)
+    self._lat_enabled = available or keep
+    self.lx3_main_keep_lateral = None
+    self._cruise_cancel_state = not available
+    if available:
+      self.autoCruiseControl_cancel_timer = 0
+      self.lx3_lat_key = self.lx3_long_key = button.physicalKey
+      self.lx3_lat_time = self.lx3_long_time = button.observedMonoTime
+    else:
+      self.lx3_auto_until = 0
+      if self._lat_enabled:
+        self.lx3_lat_key, self.lx3_lat_time = button.physicalKey, button.observedMonoTime
+
+  def _update_lx3_main_latch(self, CS, now_ns):
+    # Capture actual accepted lateral at press, not a still-pending LFA intent.
+    # Normal always-lateral pedal semantics remain unchanged.
+    a = CS.lx3Authority
+    fresh = verified(a) and 0 <= now_ns-a.statusMonoTime <= STATUS_MAX_NS
+    blocked = (not self._keep_lateral_on_cruise_off or not self._lat_enabled or not fresh or
+               not a.buttonHealthy or not CS.canValid or CS.canTimeout or a.oemEmergency or
+               CS.steerFaultTemporary or CS.steerFaultPermanent or
+               str(CS.gearShifter) not in ('drive','sport','manumatic','eco') or
+               (not self.params.get_bool('AlwaysLateral') and
+                (CS.brakePressed or (CS.gasPressed and a.config & 2))))
+    if blocked:
+      self.lx3_main_keep_lateral = None
+      return
+    for b in CS.buttonEvents:
+      if not b.physical:continue
+      if b.type == ButtonType.mainCruise and b.pressed:
+        self.lx3_main_keep_lateral = (a.epoch,a.lateralGeneration,b.observedMonoTime) if a.allowed & 1 else None
+      elif b.type != ButtonType.mainCruise:
+        self.lx3_main_keep_lateral = None
+    latch = self.lx3_main_keep_lateral
+    if latch and (a.epoch != latch[0] or not 0 <= now_ns-latch[2] < 2_000_000_000 or
+                  (not a.allowed & 1 and a.reason not in (0, 3))):
+      self.lx3_main_keep_lateral = None
+
+  @staticmethod
+  def _current_start_speed(CS):
+    # A missing/stale cluster-speed sample must not select 5 km/h at highway
+    # speed. Prefer a plausible cluster indication, otherwise measured wheels.
+    measured, cluster = CS.vEgo * CV.MS_TO_KPH, CS.vEgoCluster * CV.MS_TO_KPH
+    if not math.isfinite(measured) or measured < 0:
+      return None
+    plausible = math.isfinite(cluster) and cluster >= 0 and abs(cluster-measured) <= max(5., measured*.12)
+    return max(measured, cluster) if plausible else measured
 
   def initialize_v_cruise(self, CS, experimental_mode: bool) -> None:
     return
@@ -377,6 +528,7 @@ class VCruiseCarrot:
     self.v_cruise_cluster_kph = self.v_cruise_kph
 
   def _prepare_buttons(self, CS, v_cruise_kph):
+    physical_long_action = False
     button_kph = v_cruise_kph
     button_type = 0
     buttonEvents = CS.buttonEvents
@@ -410,6 +562,12 @@ class VCruiseCarrot:
         self.button_long_time = self._cruise_button_long_delay if bt in [ButtonType.accelCruise, ButtonType.decelCruise] else self._cruise_button_long_delay + 30
 
       elif not b.pressed and self.button_cnt > 0 and bt == self.button_prev:
+        if (self.lx3_authority and b.physical and b.durationMs > self.button_long_time * 10 and
+            not self.long_pressed and bt in (ButtonType.lfaButton, ButtonType.gapAdjustCruise, ButtonType.cancel)):
+          # A complete long gesture may arrive in one CAN batch. Preserve its
+          # lane/style/cancel action rather than inventing a short toggle.
+          self.long_pressed = physical_long_action = True
+          button_type = bt
         if bt == ButtonType.cancel:
           button_type = bt
         elif not self.long_pressed:          
@@ -444,13 +602,15 @@ class VCruiseCarrot:
           button_type = bt
         #self.button_cnt %= self.button_long_time
 
-    return button_kph, button_type, self.long_pressed
+    return button_kph, button_type, self.long_pressed or physical_long_action
 
   def _carrot_command(self, v_cruise_kph, button_type, long_pressed):
     if self.carrot_cmd_index_last != self.carrot_cmd_index:
       self.carrot_cmd_index_last = self.carrot_cmd_index
       print(f"Carrot command(cruise.py): {self.carrot_cmd} {self.carrot_arg}")
       if self.carrot_cmd == "CRUISE":
+        self.lx3_remote_cycle = True
+        self.lx3_auto_until = 0
         if self.carrot_arg == "OFF":
           self._cruise_control(-2, -1, "Cruise off (carrot command)")
         elif self.carrot_arg == "ON":
@@ -500,7 +660,7 @@ class VCruiseCarrot:
         if self.CP.carFingerprint != "HYUNDAI_PALISADE_LX3_HEV":
           self._lat_enabled = True
         self._pause_auto_speed_up = False
-        if self._soft_hold_active > 0:
+        if self._soft_hold_active > 0 and (not self.lx3_authority or CC.enabled):
           self._soft_hold_active = 0
         elif self._cruise_ready or not CC.enabled or CS.cruiseState.standstill or self.carrot_cruise_active:
           if False: #self._cruise_button_mode in [2, 3]:
@@ -523,7 +683,7 @@ class VCruiseCarrot:
         self._pause_auto_speed_up = True
         #self.carrot_cruise_active = False
 
-        if self._soft_hold_active > 0:
+        if self._soft_hold_active > 0 and (not self.lx3_authority or CC.enabled):
           self._cruise_control(-1, -1, "Cruise off,softhold mode (decelCruise)")
         elif self._cruise_ready:
           self._paddle_decel_active = True
@@ -555,6 +715,10 @@ class VCruiseCarrot:
       elif button_type == ButtonType.lfaButton:
         if self._lfa_button_mode == 0:
           self._lat_enabled = not self._lat_enabled
+          if self.lx3_authority:
+            for b in CS.buttonEvents:
+              if b.physical and b.type == ButtonType.lfaButton and not b.pressed:
+                self.lx3_lat_key, self.lx3_lat_time = b.physicalKey, b.observedMonoTime
           self._add_log("Lateral " + "enabled" if self._lat_enabled else "disabled")
         elif self._lfa_button_mode == 2:
           self.carrot_cruise_active = True
@@ -664,6 +828,14 @@ class VCruiseCarrot:
     return v_cruise_kph
 
   def _cruise_control(self, enable, cancel_timer, reason):
+    if self.lx3_authority and enable > 0 and not self.lx3_remote_cycle:
+      if not getattr(self, 'lx3_arm_status_valid', False):
+        return
+      if self.lx3_auto_blocked or not getattr(self, 'lx3_long_armed', False):
+        if not self.lx3_auto_blocked:
+          self._add_log(reason + ' > physical cruise arming required')
+        self.lx3_auto_blocked = True
+        return
     if self._cruise_cancel_state: # and self._soft_hold_active != 2:
       self._add_log(reason + " > Cancel state")
     elif enable > 0 and self._cancel_timer > 0 and cancel_timer >= 0:
@@ -680,6 +852,16 @@ class VCruiseCarrot:
         self._soft_hold_active = 0
         return
       self._activate_cruise = enable
+      if self.lx3_authority:
+        if enable > 0 and not self.lx3_remote_cycle:
+          # selfdrived owns the one-second handshake timeout. Keep this input
+          # eligible across its IPC round trips; only its explicit denial can
+          # fail the pending Carrot transaction.
+          self.lx3_auto_until = self.frame + 150
+          if self.lx3_auto_pending is None:
+            self.lx3_auto_pending = (self.frame, self._cruise_ready, self._soft_hold_active > 0)
+        elif enable < 0:
+          self.lx3_auto_until = 0
       self._cancel_timer = int(cancel_timer / 0.01)   # DT_CTRL: 0.01
       self._add_log(reason)
 
@@ -700,7 +882,8 @@ class VCruiseCarrot:
     if not CC.enabled:
       #self._pause_auto_speed_up = False
       if self._brake_pressed_count == -1 and self._soft_hold_active > 0:
-        self._soft_hold_active = 2
+        if not self.lx3_authority:
+          self._soft_hold_active = 2
         #self.autoCruiseControl_cancel_timer = 0
         self._cruise_control(1, -1, "Cruise on (soft hold)")
       # GM: autoResume

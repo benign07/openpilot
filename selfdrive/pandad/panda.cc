@@ -5,12 +5,42 @@
 #include <cassert>
 #include <stdexcept>
 #include <vector>
+#include <random>
 
 #include "cereal/messaging/messaging.h"
 #include "common/swaglog.h"
+#include "common/timing.h"
 #include "common/util.h"
 
 const bool PANDAD_MAXOUT = getenv("PANDAD_MAXOUT") != nullptr;
+static_assert(sizeof(lx3_status_t) == LX3_STATUS_SIZE, "paired status layout");
+static_assert(sizeof(spi_diagnostics_t) == SPI_DIAGNOSTICS_SIZE, "optional SPI diagnostic layout");
+
+void Panda::report_spi_mcu_diagnostics() {
+  const double now = millis_since_boot();
+  if (!lx3_guard_ || !spi_mcu_diagnostics_supported_ || now - last_spi_mcu_report_ms_ < 5000.0) return;
+  last_spi_mcu_report_ms_ = now;
+  spi_diagnostics_t s{};
+  const int n = handle->control_read(SPI_DIAGNOSTICS_REQUEST, SPI_DIAGNOSTICS_VERSION, 0,
+    reinterpret_cast<unsigned char*>(&s), sizeof(s), 20);
+  if (n < 0) {
+    LOGW("SPI_MCU_STATS read_failed=%d", n);
+    return;
+  }
+  if (n != static_cast<int>(sizeof(s)) || s.version != SPI_DIAGNOSTICS_VERSION || s.size != sizeof(s) ||
+      s.reserved2 != 0U) {
+    // Older firmware returns an empty response for an unknown request. This
+    // optional diagnostic never changes authority or pandaStates validity.
+    spi_mcu_diagnostics_supported_ = false;
+    LOGW("SPI_MCU_STATS unsupported_size=%d version=%u", n, s.version);
+    return;
+  }
+  LOGW("SPI_MCU_STATS mono_ms=%.0f version=%u last_rx_state=%u last_tx_state=%u legacy=%u header_ok=%u data_ok=%u header_checksum_bad=%u header_sync_bad=%u data_checksum_bad=%u unexpected_rx_state=%u unexpected_tx_state=%u can_backpressure_nack=%u other_nack=%u version_requests=%u bad_length=%u fill11=%u fill13=%u fill14=%u",
+    now, s.version, s.last_unexpected_rx_state, s.last_unexpected_tx_state, s.legacy_checksum_errors, s.header_ok, s.data_ok, s.header_checksum_bad,
+    s.header_sync_bad, s.data_checksum_bad, s.unexpected_rx_state, s.unexpected_tx_state,
+    s.can_backpressure_nack, s.other_nack, s.version_requests, s.bad_length,
+    s.header_fill_11, s.header_fill_13, s.header_fill_14);
+}
 
 Panda::Panda(std::string serial) {
   handle = std::make_unique<PandaSpiHandle>(serial);
@@ -37,7 +67,90 @@ std::vector<std::string> Panda::list() {
 }
 
 void Panda::set_safety_model(cereal::CarParams::SafetyModel safety_model, uint16_t safety_param) {
+  lx3_guard_ = false;
+  lx3_epoch_ = 0;
+  lx3_sequence_ = 0;
+  const bool guarded = safety_model == cereal::CarParams::SafetyModel::HYUNDAI_CANFD && (safety_param & 2048U) != 0U;
+  if (guarded && !get_lx3_status()) {
+    // Old firmware ignores unknown safety bits. Never send it 190|2048 and
+    // accidentally activate the legacy unrestricted policy.
+    LOGE("LX3 authority v%d firmware capability missing", LX3_PROTOCOL_VERSION);
+    handle->control_write(0xdc, (uint16_t)cereal::CarParams::SafetyModel::NO_OUTPUT, 0);
+    return;
+  }
   handle->control_write(0xdc, (uint16_t)safety_model, safety_param);
+  if (guarded) {
+    const auto initial = get_lx3_status();
+    if (!initial || initial->profile != 1U) {
+      LOGE("LX3 authority profile rejected");
+      handle->control_write(0xdc, (uint16_t)cereal::CarParams::SafetyModel::NO_OUTPUT, 0);
+      return;
+    }
+    if (!seal_lx3_epoch()) {
+      LOGE("LX3 authority transport incarnation failed");
+      handle->control_write(0xdc, (uint16_t)cereal::CarParams::SafetyModel::NO_OUTPUT, 0);
+      return;
+    }
+    lx3_guard_ = true;
+    spi_mcu_diagnostics_supported_ = true;
+  }
+}
+
+bool Panda::seal_lx3_epoch() {
+  std::random_device random;
+  uint64_t epoch = 0;
+  do { epoch = (uint64_t(random()) << 32U) | uint64_t(random()); } while (epoch == 0U);
+  handle->control_write(LX3_EPOCH_HIGH_REQUEST, uint16_t(epoch >> 48U), uint16_t(epoch >> 32U));
+  handle->control_write(LX3_EPOCH_LOW_REQUEST, uint16_t(epoch >> 16U), uint16_t(epoch));
+  const auto sealed = get_lx3_status();
+  if (!sealed || sealed->profile != 1U || sealed->epoch != epoch || sealed->allowed != 0U) return false;
+  lx3_epoch_ = epoch; lx3_sequence_ = 0;
+  return true;
+}
+
+std::optional<lx3_status_t> Panda::get_lx3_status() {
+  lx3_status_t status{};
+  const int n = handle->control_read(LX3_STATUS_REQUEST, 0, 0, reinterpret_cast<unsigned char*>(&status), sizeof(status));
+  if (n >= 0 && n != static_cast<int>(sizeof(status))) LOGE("LX3 status size mismatch: received %d, expected %zu", n, sizeof(status));
+  return lx3_status_valid(&status, n) ? std::make_optional(status) : std::nullopt;
+}
+
+void Panda::send_lx3_state(cereal::Lx3Authority::Reader a, bool fresh) {
+  if (!lx3_guard_) return;
+  fresh = fresh && a.getVersion() == LX3_PROTOCOL_VERSION && a.getEpoch() == lx3_epoch_;
+  const uint16_t key = fresh ? a.getDecisionKey() : 0U;
+  const uint8_t button = key >> 8U;
+  const uint8_t kind = button == 128U ? 1U : button == 8U ? 2U : button == 1U ? 3U : button == 2U ? 4U : 0U;
+  const uint16_t value = fresh ? ((key & 255U) << 8U) | (kind << 4U) | (a.getAutoResume() ? 4U : 0U) |
+                                (a.getRefuseLong() ? 8U : 0U) | a.getIntent() : 0x80U;
+  const uint16_t generation = fresh ? a.getPendingGeneration() : 0U;
+  const uint16_t config = fresh ? a.getConfig() : 0U;
+  const uint16_t long_ms = fresh ? a.getLongPressMs() : 700U;
+  const uint16_t revision = fresh ? a.getObservedLongRevision() : 0U;
+  const uint32_t refuse_after = fresh && a.getRefuseLong() ? a.getRefuseAfterSequence() : 0U;
+  if (lx3_sequence_ == UINT32_MAX) {
+    set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
+    return;
+  }
+  const uint32_t sequence = ++lx3_sequence_;
+  const uint64_t binding = lx3_state_binding(lx3_epoch_, sequence, value, generation, config, long_ms, revision, refuse_after);
+  handle->control_write(LX3_CONFIG_REQUEST, config, long_ms);
+  handle->control_write(LX3_SEQUENCE_REQUEST, sequence >> 16U, sequence);
+  handle->control_write(LX3_REVOKE_ACK_REQUEST, revision, 0U);
+  handle->control_write(LX3_REFUSAL_REQUEST, refuse_after >> 16U, refuse_after);
+  handle->control_write(LX3_BINDING_HIGH_REQUEST, binding >> 48U, binding >> 32U);
+  handle->control_write(LX3_BINDING_LOW_REQUEST, binding >> 16U, binding);
+  lx3_status_t status{};
+  const int n = handle->control_read(LX3_STATE_REQUEST, value, generation,
+    reinterpret_cast<unsigned char*>(&status), sizeof(status));
+  if (!lx3_status_valid(&status, n) || status.epoch != lx3_epoch_ || status.sequence != sequence) {
+    LOGE("LX3 STATE not acknowledged");
+    if (lx3_status_valid(&status, n) && status.profile == 1U && status.epoch == 0U) {
+      // A comms/mode reset invalidated all queued identities. Establish a new
+      // session only; old host intent still cannot cite a new physical event.
+      if (!seal_lx3_epoch()) set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
+    }
+  }
 }
 
 void Panda::set_alternative_experience(uint16_t alternative_experience) {
@@ -66,7 +179,10 @@ void Panda::set_uart_baud(int uart, int rate) {
 cereal::PandaState::PandaType Panda::get_hw_type() {
   unsigned char hw_query[1] = {0};
 
-  handle->control_read(0xc1, 0, 0, hw_query, 1);
+  const int length = handle->control_read(0xc1, 0, 0, hw_query, sizeof(hw_query));
+  if (length != static_cast<int>(sizeof(hw_query))) {
+    throw std::runtime_error("Panda hardware type SPI read failed or incomplete");
+  }
   return (cereal::PandaState::PandaType)(hw_query[0]);
 }
 
@@ -87,6 +203,7 @@ void Panda::set_ir_pwr(uint16_t ir_pwr) {
 std::optional<health_t> Panda::get_state() {
   health_t health {0};
   int err = handle->control_read(0xd2, 0, 0, (unsigned char*)&health, sizeof(health));
+  if (err == static_cast<int>(sizeof(health))) report_spi_mcu_diagnostics();
   return err >= 0 ? std::make_optional(health) : std::nullopt;
 }
 
@@ -194,6 +311,27 @@ void Panda::pack_can_buffer(const capnp::List<cereal::CanData>::Reader &can_data
 
     // set checksum
     ((can_header *) &send_buf[pos])->checksum = calculate_checksum(&send_buf[pos], msg_size);
+
+    const auto ci = cmsg.getLx3Identity();
+    if (lx3_tx_guarded_address(cmsg.getAddress()) && ci.getValid()) {
+      const lx3_tx_identity_t identity{ci.getEpoch(), ci.getGeneration(), ci.getAxis(), true};
+      uint8_t prefix[8], epoch[8];
+      lx3_tx_encode(&identity, &send_buf[pos], msg_size, prefix, epoch);
+      constexpr size_t marker_size = sizeof(can_header) + 8U;
+      memmove(&send_buf[pos + 2U * marker_size], &send_buf[pos], msg_size);
+      for (unsigned i = 0U; i < 2U; i++) {
+        can_header marker{};
+        marker.bus = LX3_TX_MARKER_BUS;
+        marker.addr = i == 0U ? LX3_TX_PREFIX_ADDR : LX3_TX_EPOCH_ADDR;
+        marker.extended = 1U;
+        marker.data_len_code = 8U;
+        uint8_t *start = &send_buf[pos + i * marker_size];
+        memcpy(start, &marker, sizeof(marker));
+        memcpy(start + sizeof(marker), i == 0U ? prefix : epoch, 8U);
+        reinterpret_cast<can_header*>(start)->checksum = calculate_checksum(start, marker_size);
+      }
+      pos += 2U * marker_size;
+    }
 
     pos += msg_size;
 

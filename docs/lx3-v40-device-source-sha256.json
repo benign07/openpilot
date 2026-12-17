@@ -1,0 +1,22 @@
+{
+  "public_parent": "6a3d7783b50490370e4a58f3f9a9ce683fd94845",
+  "local_build37_source": "58230d7431cd9a7a9a5057af2147f573f0f90095",
+  "verified_installation_source_sha256": {
+    "opendbc_repo/opendbc/dbc/generator/hyundai/hyundai_canfd_lx3_hev.dbc": "24ba020652649f5809f0e684694ccfec5bdbe14699bf6dc432ff2054a7b49297",
+    "opendbc_repo/opendbc/car/hyundai/lx3_time.py": "5f164db6ccb8fb572f3a05ea10ff0e73543ef98ceb286242c0dbfef203bc4626",
+    "opendbc_repo/opendbc/car/hyundai/carstate.py": "9609a470ed245af75f7af480c3ac5937cc9e26f694bda91e1c3e5a14a1f8112b",
+    "system/timed.py": "2a7559d5911450116ead417e89f9cfb877dfd9c24d4bbeb738b1f6927f9c6ce8",
+    "selfdrive/ui/onroad/hud_renderer.py": "8654ee27713ac2b174f6581ecf5ce3eab6b3f37f87f139df28f298b26e959494",
+    "opendbc_repo/opendbc/dbc/hyundai_canfd_lx3_hev_generated.dbc": "d7f54a6a762249d7b7db5e2b8386637335d2a6273a66e649d5579feb37078178",
+    "opendbc_repo/opendbc/car/hyundai/hyundaicanfd.py": "3f0610459a86f906a824b3da2076285be89f7c8b9cb60335c34b1b95fb046313",
+    "opendbc_repo/opendbc/safety/safety/safety_hyundai_canfd.h": "13f92293ca102682636b34b1c4818afe24d5f94f0a4a56416079e884e308fa11",
+    "selfdrive/pandad/pandad.py": "5b1fb6bac45f4049a3c1b0ede89c9243723cac6cede62ee0833310e9ab3c8015",
+    "opendbc_repo/opendbc/can/dbc.py": "8e59f195df40105cb4fcff161b6d9dc496b0c5d60cd799862842f1017bbd6e80",
+    "opendbc_repo/opendbc/can/parser.py": "2e99d9e065a0758453becc55f886d90a33960be08ea5e4f9b6bf3202275063af",
+    "common/time_helpers.py": "7e846c4963dc4950c2b2fc96307e21628add9552d19c91dbbca51140cf8caf81"
+  },
+  "passive_recorder_review_copy": {
+    "source": "selfdrive/carrot/can_diagnostics/lx3_bus1_observer_v40_review.py",
+    "device_verification_removed": true
+  }
+}

@@ -18,6 +18,8 @@ from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
+from opendbc.car.hyundai.lx3_buttons import uses_lx3_authority
+from openpilot.selfdrive.car.lx3_authority import copy_status, populate_car_state
 from openpilot.selfdrive.car.cruise import VCruiseCarrot
 from openpilot.selfdrive.car.car_specific import MockCarState
 
@@ -27,6 +29,20 @@ EventName = log.OnroadEvent.EventName
 
 # forward
 carlog.addHandler(ForwardingHandler(cloudlog))
+
+
+def surround_display_context(sm, now_nanos):
+  """Reuse card's existing subscriptions; display data never grants control."""
+  for service in ('radarState', 'modelV2'):
+    if not (sm.valid[service] and sm.alive[service] and
+            0 < int(sm.logMonoTime[service]) <= now_nanos and
+            now_nanos - int(sm.logMonoTime[service]) <= 200_000_000):
+      return None
+  radar = sm['radarState']
+  if not (0 < int(radar.mdMonoTime) <= now_nanos and
+          now_nanos - int(radar.mdMonoTime) <= 200_000_000):
+    return None
+  return radar, int(sm.logMonoTime['radarState'])
 
 
 def obd_callback(params: Params) -> ObdCallback:
@@ -194,6 +210,8 @@ class Car:
     #self.t2 = time.monotonic()
 
     #self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
+    if uses_lx3_authority(self.CP):
+      copy_status(CS, self.sm, time.monotonic_ns())
     self.v_cruise_helper.update_v_cruise(CS, self.sm, self.is_metric)
     #self.t3 = time.monotonic()
     if self.sm['carControl'].enabled and not self.CC_prev.enabled:
@@ -215,6 +233,9 @@ class Car:
     CS.latEnabled = self.v_cruise_helper._lat_enabled
     CS.useLaneLineSpeed = self.v_cruise_helper.useLaneLineSpeedApply
     CS.carrotCruise = 1 if self.v_cruise_helper.carrot_cruise_active else 0
+    if uses_lx3_authority(self.CP):
+      populate_car_state(CS, self.sm, self.v_cruise_helper, self.params, time.monotonic_ns())
+      CS.lx3SteeringLimited = self.last_actuators_output.lx3AngleLimited
 
     self.CI.CS.softHoldActive = CS.softHoldActive
     return CS, RD
@@ -263,8 +284,14 @@ class Car:
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       model_v2 = self.sm['modelV2'] if self.sm.valid['modelV2'] and self.sm.alive['modelV2'] else None
-      self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos, model_v2)
-      self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
+      if self.CP.carFingerprint == 'HYUNDAI_PALISADE_LX3_HEV':
+        self.last_actuators_output, can_sends = self.CI.apply(
+          CC, now_nanos, model_v2, display_context=surround_display_context(self.sm, now_nanos))
+      else:
+        self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos, model_v2)
+      authority = CC.lx3Authority if uses_lx3_authority(self.CP) else None
+      self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid,
+                                                 lx3_authority=authority))
 
       self.CC_prev = CC
 

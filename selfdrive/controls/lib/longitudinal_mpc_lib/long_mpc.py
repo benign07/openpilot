@@ -11,6 +11,8 @@ from openpilot.selfdrive.modeld.constants import index_function
 from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
 # from openpilot.selfdrive.carrot.carrot_functions import CarrotPlanner
 from openpilot.selfdrive.carrot.carrot_functions import XState
+from openpilot.selfdrive.controls.lib.flexible_gap import DecelerationGap, FlexibleGap, FlexibleGapSettings, MIN_FLEX_TF
+from openpilot.selfdrive.controls.lib.approach_comfort import additional_approach_tf, speed_gap_reduction
 
 if __name__ == '__main__':  # generating code
   from openpilot.third_party.acados.acados_template import AcadosModel, AcadosOcp, AcadosOcpSolver
@@ -250,6 +252,8 @@ class LongitudinalMpc:
 
 
   def reset(self):
+    self.flex_gap = FlexibleGap(self.dt)
+    self.decel_gap = DecelerationGap(self.dt)
     # self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
     self.solver.reset()
     # self.solver.options_set('print_level', 2)
@@ -279,6 +283,9 @@ class LongitudinalMpc:
     self.set_weights()
 
   def set_cost_weights(self, cost_weights, constraint_cost_weights):
+    # Passive copies for PC replay; never used by the production calculation.
+    self.evidence_cost_weights = [float(x) for x in cost_weights]
+    self.evidence_constraint_weights = [float(x) for x in constraint_cost_weights]
     W = np.asfortranarray(np.diag(cost_weights))
     for i in range(N):
       # TODO don't hardcode A_CHANGE_COST idx
@@ -361,7 +368,12 @@ class LongitudinalMpc:
     self.cruise_min_a = min_a
     self.max_a = max_a
 
-  def update(self, carrot, reset_state, radarstate, v_cruise, x, v, a, j, personality=log.LongitudinalPersonality.standard):
+  def update(self, carrot, reset_state, radarstate, v_cruise, x, v, a, j, personality=log.LongitudinalPersonality.standard, approach_extra_tf=0.0,
+             flex_gap_settings=FlexibleGapSettings(), flex_gap_eligible=False, observed_a_ego=0.0, flex_gap_gentle_stop=False,
+             speed_gap_eligible=False):
+    self.evidence_problem = None
+    self.speed_gap_reduction_m = 0.0
+    self.approach_margin_applied_m = 0.0
     v_ego = self.x0[1]
     a_ego = self.x0[2]
     t_follow = carrot.get_T_FOLLOW(personality, v_ego, a_ego)
@@ -386,6 +398,29 @@ class LongitudinalMpc:
       v_cruise, stop_x, mode = carrot.v_cruise, carrot.stop_dist, carrot.mode
       desired_distance = desired_follow_distance(v_ego, lead_v_0, comfort_brake, stop_distance, t_follow)
       t_follow = carrot.dynamic_t_follow(t_follow, radarstate.leadOne, desired_distance, self.prev_a)
+
+    nominal_tf = getattr(carrot, 'flex_gap_nominal_tf', 0.0)
+    gentle_stop = flex_gap_gentle_stop and 1.0 <= v_ego < 6.0 and -0.8 < observed_a_ego < -0.1
+    decel_tf = self.decel_gap.update(
+      flex_gap_settings, (radarstate.leadOne, radarstate.leadTwo),
+      eligible=(flex_gap_eligible and mode == 'acc' and not reset_state
+                and nominal_tf > 0.0 and t_follow >= nominal_tf - 0.005),
+      v_ego=v_ego, a_ego=observed_a_ego, planned_a=a_ego,
+      base_tf=min(t_follow, nominal_tf) if nominal_tf > 0.0 else t_follow,
+      stop_distance=stop_distance, comfort_brake=comfort_brake, lead_brake=COMFORT_BRAKE,
+    )
+    legacy_reduce_tf = self.flex_gap.update(
+      flex_gap_settings, (radarstate.leadOne, radarstate.leadTwo),
+      eligible=(flex_gap_eligible and mode == 'acc' and not reset_state and decel_tf <= 0.0
+                and (t_follow >= nominal_tf - 0.005 if gentle_stop else abs(t_follow - nominal_tf) < 0.005)),
+      v_ego=v_ego, a_ego=observed_a_ego, base_tf=min(t_follow, nominal_tf) if gentle_stop else t_follow,
+      stop_distance=stop_distance, comfort_brake=comfort_brake, gentle_stop=gentle_stop,
+    )
+    reduce_tf = max(legacy_reduce_tf, decel_tf)
+    if legacy_reduce_tf > 0.0 or (decel_tf > 0.0 and self.decel_gap.braking):
+      # Never accelerate deliberately toward the relaxed reference. Preserve
+      # the existing feasible initial acceleration floor and negative bounds.
+      self.max_a = min(self.max_a, max(0.0, a_ego - 0.05))
 
     # To estimate a safe distance from a moving lead, we calculate how much stopping
     # distance that lead needs as a minimum. We can add that to the current distance
@@ -454,6 +489,64 @@ class LongitudinalMpc:
     else:
       raise NotImplementedError(f'Planner mode {self.mode} not recognized in planner update')
 
+    # Comfort target only: preserve physical x_obstacles and all constraint params.
+    self.yref[:,0] = 0.0
+    if mode == 'acc' and not reset_state and (approach_extra_tf > 0.0 or reduce_tf > 0.0 or speed_gap_eligible):
+      gap_v = np.maximum(0.0, self.x_sol[:,1] + v_ego - self.x_sol[0,1])
+      preferred = x_obstacles.copy()
+      without_early = x_obstacles.copy()
+      extra = additional_approach_tf(t_follow, nominal_tf, approach_extra_tf)
+      for index, lead in enumerate((radarstate.leadOne, radarstate.leadTwo)):
+        if lead.status and lead.radar and lead.radarTrackId >= 0:
+          preferred[:,index] -= gap_v * extra
+          if index == 0 and (reduce_tf > 0.0 or speed_gap_eligible):
+            # Only the primary's comfort reference is relaxed: legacy radard
+            # may move leadTwo up to 8 m closer. The original obstacle and
+            # asymmetric danger cost stay intact. Leave 5% headroom outside
+            # that cost boundary at the current predicted speeds.
+            full_distance = get_safe_obstacle_distance(gap_v, t_follow, comfort_brake, stop_distance)
+            reduction = np.minimum(gap_v * legacy_reduce_tf,
+                                   np.maximum(0.0, (1.0 - LEAD_DANGER_FACTOR - 0.05) * full_distance))
+            if gentle_stop:
+              # Relax only the nominal moving term, leaving stock decel/dynamic
+              # headroom, absolute stop distance and braking equivalence intact.
+              limit_tf = min(t_follow, nominal_tf) * (1.0 - max(70, min(100, flex_gap_settings.minimum_ratio)) / 100.0)
+              reduction = np.where(gap_v < 6.0, np.minimum(reduction, gap_v * limit_tf), 0.0)
+            else:
+              reduction = np.minimum(reduction, gap_v * max(0.0, t_follow - MIN_FLEX_TF))
+            # The braking maneuver can span speed/mode thresholds of the old
+            # cruising gate. Its offset never includes standstill/braking terms.
+            decel_reduction = np.minimum(np.minimum(gap_v, max(0.0, v_ego)) * decel_tf,
+                                        np.maximum(0.0, (1.0 - LEAD_DANGER_FACTOR - 0.05) * full_distance))
+            nominal_distance = desired_follow_distance(gap_v, lead_xv_0[:, 1], comfort_brake,
+                                                       stop_distance, min(t_follow, nominal_tf) if nominal_tf > 0.0 else t_follow)
+            decel_reduction = np.minimum(decel_reduction, np.maximum(0.0, nominal_distance - stop_distance))
+            reduction = np.maximum(reduction, decel_reduction)
+            if speed_gap_eligible:
+              # Scale the nominal following distance, not the whole stopped
+              # obstacle. Preserve stock decel/dynamic TF headroom and the
+              # separate early-braking preference. A limiting secondary lead
+              # still wins unchanged through min(x_obstacles).
+              nominal = desired_follow_distance(gap_v, lead_xv_0[:, 1], comfort_brake,
+                                                stop_distance, min(t_follow, nominal_tf) if nominal_tf > 0.0 else t_follow)
+              speed_reduction = np.array([speed_gap_reduction(float(vv), float(dd), stop_distance)
+                                          for vv, dd in zip(gap_v, nominal)])
+              speed_reduction = np.minimum(speed_reduction,
+                                           np.maximum(0.0, (1.0 - LEAD_DANGER_FACTOR - 0.05) * full_distance))
+              self.speed_gap_reduction_m = float(speed_reduction[0])
+              # Both features describe relaxation from the same stock target.
+              # Taking the greater qualified reduction avoids 0.9*0.7 stacking.
+              reduction = np.maximum(reduction, speed_reduction)
+            preferred[:,index] += reduction
+            without_early[:,index] += reduction
+      self.approach_margin_applied_m = float(max(0.0, np.max(np.min(without_early, axis=1)-np.min(preferred, axis=1))))
+      shift = np.min(x_obstacles, axis=1) - np.min(preferred, axis=1)
+      self.yref[:,0] = shift / (gap_v + 10.0)
+      # desired_distance describes leadOne; do not inflate its display for a
+      # vision-only primary when only the secondary radar lead gets headroom.
+      primary = radarstate.leadOne
+      if primary.status and primary.radar and primary.radarTrackId >= 0:
+        self.desired_distance += float(shift[0])
     self.yref[:,1] = x
     self.yref[:,2] = v
     self.yref[:,3] = a
@@ -470,7 +563,42 @@ class LongitudinalMpc:
 
     self.t_follow = t_follow
 
+    # Copy already-computed inputs only on requested LX3 evidence cycles.
+    # No second solver, solver.get(), CAN writes, or control-state changes.
+    evidence = None
+    if getattr(self, 'evidence_requested', False):
+      try:
+        evidence_started = time.perf_counter_ns()
+        evidence = {'mode': mode, 'reset_state': bool(reset_state), 'x0': self.x0.tolist(),
+                    'params': self.params.tolist(), 'yref': self.yref.tolist(),
+                    'weights': self.evidence_cost_weights, 'constraint_weights': self.evidence_constraint_weights,
+                    'obstacles': x_obstacles.tolist(), 't_idxs': T_IDXS.tolist(), 't_diffs': T_DIFFS.tolist(),
+                    'v_cruise': float(v_cruise), 'cruise_min_a': float(self.cruise_min_a), 'max_a': float(self.max_a),
+                    'reference_modifiers_active': bool(approach_extra_tf > 0. or reduce_tf > 0. or self.speed_gap_reduction_m > 0.),
+                    'speed_gap': {'eligible': bool(speed_gap_eligible),
+                                  'requested_reduction_m': float(self.speed_gap_reduction_m),
+                                  'ratio_at_100_kph': .9},
+                    'warm_x': self.x_sol.tolist(), 'warm_u': self.u_sol.tolist(),
+                    'warm_scope': 'previous_primal_solution_not_internal_dual_state',
+                    'flex': {'eligible': bool(flex_gap_eligible), 'gentle_stop': bool(gentle_stop),
+                             'reason': self.flex_gap.last_reason,
+                             'stable_s': float(self.flex_gap.stable_time), 'reduction_ratio': float(self.flex_gap.reduction),
+                             'reduce_tf_s': float(reduce_tf), 'nominal_tf': float(nominal_tf)},
+                    'deceleration_gap': {'phase': self.decel_gap.phase, 'reason': self.decel_gap.reason,
+                                        'reduction_ratio': float(self.decel_gap.reduction),
+                                        'reduce_tf_s': float(decel_tf), 'recovery_s': float(self.decel_gap.recovery_s),
+                                        'recovery_duration_s': self.decel_gap.RECOVERY_SECONDS}}
+        evidence['copy_us'] = (time.perf_counter_ns() - evidence_started)/1000.
+      except Exception:
+        evidence = {'capture_error': True}
     self.run()
+    if evidence is not None:
+      try:
+        evidence.update(output_x=self.x_sol.tolist(), output_u=self.u_sol.tolist(),
+                        solution_status=int(getattr(self, 'evidence_solve_status', self.solution_status)), solve_s=float(self.solve_time))
+        self.evidence_problem = evidence
+      except Exception:
+        self.evidence_problem = {'capture_error': True}
     if (np.any(lead_xv_0[FCW_IDXS,0] - self.x_sol[FCW_IDXS,0] < CRASH_DISTANCE) and
             radarstate.leadOne.modelProb > 0.9):
       self.crash_cnt += 1
@@ -495,6 +623,7 @@ class LongitudinalMpc:
     self.solver.constraints_set(0, "ubx", self.x0)
 
     self.solution_status = self.solver.solve()
+    self.evidence_solve_status = self.solution_status  # Preserve failure before stock reset clears it.
     self.solve_time = float(self.solver.get_stats('time_tot')[0])
     self.time_qp_solution = float(self.solver.get_stats('time_qp')[0])
     self.time_linearization = float(self.solver.get_stats('time_lin')[0])

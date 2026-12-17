@@ -15,6 +15,7 @@
 #include "common/swaglog.h"
 #include "common/timing.h"
 #include "common/util.h"
+#include "selfdrive/pandad/state_schedule.h"
 #include "system/hardware/hw.h"
 
 #define MAX_IR_PANDA_VAL 50
@@ -75,8 +76,11 @@ void can_send_thread(Panda *panda, bool fake_send) {
     capnp::FlatArrayMessageReader cmsg(aligned_buf.align(msg.get()));
     cereal::Event::Reader event = cmsg.getRoot<cereal::Event>();
 
-    // Don't send if older than 1 second
-    if ((nanos_since_boot() - event.getLogMonoTime() < 1e9) && !fake_send) {
+    // LX3 authority-tagged commands must not survive a stalled host queue.
+    bool guarded = false;
+    for (const auto frame : event.getSendcan()) guarded |= frame.getLx3Identity().getValid();
+    const uint64_t max_age = guarded ? 100000000ULL : 1000000000ULL;
+    if ((!guarded || event.getValid()) && (nanos_since_boot() - event.getLogMonoTime() < max_age) && !fake_send) {
       LOGT("sending sendcan to panda: %s", (panda->hw_serial()).c_str());
       panda->can_send(event.getSendcan());
       LOGT("sendcan sent to panda: %s", (panda->hw_serial()).c_str());
@@ -211,6 +215,33 @@ std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroa
 
   auto ps = pss[0];
   fill_panda_state(ps, panda->hw_type, health);
+  if (panda->lx3_guarded()) {
+    const auto status = panda->get_lx3_status();
+    if (!status) {
+      evt.setValid(false);
+    } else {
+      const auto &s = *status;
+      auto a = ps.initLx3Authority();
+      a.setVersion(s.version); a.setProfile(s.profile); a.setAllowed(s.allowed);
+      a.setInputReady(s.input_ready != 0); a.setEpoch(s.epoch); a.setSequence(s.sequence);
+      a.setPendingKey(s.pending_key); a.setPendingGeneration(s.pending_generation);
+      a.setLateralGeneration(s.lateral_generation); a.setLongitudinalGeneration(s.longitudinal_generation);
+      a.setLateralRevision(s.lateral_revision); a.setLongitudinalRevision(s.longitudinal_revision);
+      a.setConfig(s.config); a.setLongPressMs(s.lfa_long_ms); a.setReason(s.reason);
+      a.setPendingAgeMs(s.pending_age_ms); a.setHeartbeatAgeMs(s.heartbeat_age_ms);
+      a.setOemLateralPassthrough(s.oem_lateral_passthrough);
+      a.setOemLongitudinalPassthrough(s.oem_longitudinal_passthrough);
+      a.setOemEmergency(s.oem_emergency != 0);
+      a.setArmed(s.armed);
+      a.setLongPendingKey(s.long_pending_key); a.setLongPendingGeneration(s.long_pending_generation);
+      a.setLongPendingAgeMs(s.long_pending_age_ms);
+      a.setPendingAxes(s.pending_axes); a.setLongPendingAxes(s.long_pending_axes);
+      a.setRefusedSequence(s.refused_sequence);
+      ps.setControlsAllowed((s.allowed & 2U) != 0U);
+      ps.setControlsAllowedRESERVED1((s.allowed & 1U) != 0U);
+      ps.setControlsAllowedRESERVED2((s.allowed & 2U) != 0U);
+    }
+  }
 
   auto cs = std::array{ps.initCanState0(), ps.initCanState1(), ps.initCanState2()};
   for (uint32_t j = 0; j < PANDA_CAN_CNT; j++) {
@@ -359,43 +390,54 @@ void pandad_run(Panda *panda) {
 
   Params params;
   RateKeeper rk("pandad", 100);
-  SubMaster sm({"selfdriveState"});
+  SubMaster sm({"selfdriveState", "carControl", "carState"});
   PubMaster pm({"can", "pandaStates", "peripheralState"});
   PandaSafety panda_safety(panda);
   bool engaged = false;
   bool is_onroad = false;
+  PandaStateSchedule schedule;
 
   // Main loop: receive CAN data and process states
   while (!do_exit && check_connected(panda)) {
     can_recv(panda, &pm);
+    const bool guarded = panda->lx3_guarded();
+    schedule.set_guarded(guarded);
 
     // Process peripheral state at 20 Hz
-    if (rk.frame() % 5 == 0) {
+    if (schedule.peripheral(rk.frame(), nanos_since_boot())) {
       process_peripheral_state(panda, &pm, no_fan_control);
     }
 
     // Process panda state at 10 Hz
-    if (rk.frame() % 10 == 0) {
+    if (schedule.state(rk.frame(), nanos_since_boot())) {
       sm.update(0);
       engaged = sm.allAliveAndValid({"selfdriveState"}) && sm["selfdriveState"].getSelfdriveState().getEnabled();
       is_onroad = params.getBool("IsOnroad");
+      const uint64_t now = nanos_since_boot();
+      const bool fresh = is_onroad && sm.allAliveAndValid({"carControl", "carState", "selfdriveState"}) &&
+        (now - sm["carControl"].getLogMonoTime() < 100000000ULL) &&
+        (now - sm["carState"].getLogMonoTime() < 100000000ULL) &&
+        (now - sm["selfdriveState"].getLogMonoTime() < 100000000ULL);
+      panda->send_lx3_state(sm["carControl"].getCarControl().getLx3Authority(), fresh);
       process_panda_state(panda, &pm, engaged, is_onroad, spoofing_started);
       panda_safety.configureSafetyMode(is_onroad);
     }
 
     // Send out peripheralState at 2Hz
-    if (rk.frame() % 50 == 0) {
+    if (schedule.publish(rk.frame(), nanos_since_boot())) {
       send_peripheral_state(panda, &pm);
     }
 
     // Forward logs from panda to cloudlog if available
-    std::string log = panda->serial_read();
-    if (!log.empty()) {
-      if (log.find("Register 0x") != std::string::npos) {
-        // Log register divergent faults as errors
-        LOGE("%s", log.c_str());
-      } else {
-        LOGD("%s", log.c_str());
+    if (!guarded || schedule.serial(rk.frame(), nanos_since_boot())) {
+      std::string log = panda->serial_read();
+      if (!log.empty()) {
+        if (log.find("Register 0x") != std::string::npos) {
+          // Log register divergent faults as errors
+          LOGE("%s", log.c_str());
+        } else {
+          LOGD("%s", log.c_str());
+        }
       }
     }
 

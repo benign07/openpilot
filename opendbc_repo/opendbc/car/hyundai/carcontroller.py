@@ -6,6 +6,9 @@ from opendbc.car.hyundai import hyundaicanfd, hyundaican
 from opendbc.car.hyundai.carstate import CarState
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import HyundaiFlags, Buttons, CarControllerParams, CAR, CAN_GEARS, HyundaiExtFlags
+from opendbc.car.hyundai.lx3_buttons import uses_lx3_authority
+from opendbc.car.hyundai.manual_steering import ManualSteeringCeiling, LX3_DRIVER_RELEASE_RATIO, LX3_DRIVER_YIELD_RATIO
+from opendbc.car.hyundai.lx3_haptic_notifications import HapticNotifications
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.vehicle_model import VehicleModel
 
@@ -14,6 +17,7 @@ LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 
 from openpilot.common.params import Params
+from openpilot.selfdrive.controls.lib.notification_preferences import TrafficHapticPreferences
 
 # EPS faults if you apply torque while the steering angle is above 90 degrees for more than 1 second
 # All slightly below EPS thresholds to avoid fault
@@ -22,8 +26,9 @@ MAX_ANGLE_FRAMES = 89
 MAX_ANGLE_CONSECUTIVE_FRAMES = 2
 DRIVER_TORQUE_FILTER_TAU = 0.12
 PRE_OVERRIDE_PREDICTION_TIME = 0.15
-PRE_OVERRIDE_START_RATIO = 0.90
+PRE_OVERRIDE_START_RATIO = LX3_DRIVER_YIELD_RATIO
 PRE_OVERRIDE_MAX_TORQUE_DELTA = -10.0
+PRE_OVERRIDE_FILTERED_MIN_RATIO = 0.65
 
 vibrate_intervals = [
   (0.0, 0.5),
@@ -69,7 +74,7 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
                                      wheelbase_m: float,
                                      steer_ratio: float,
                                      steer_sw_max_deg: float,
-                                     model_v2=None) -> float:
+                                     model_v2=None, limit_target_first=False, rate_scale=1.0) -> float:
   max_lat_accel = 8.5   # m/s^2
   max_lat_jerk  = 4.0   # m/s^3
   y_std_1s = 0.1
@@ -104,12 +109,21 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
     max_drw_per_tick_deg,
     max_sw_rate_deg_per_tick / steer_ratio
   )
+  # LX3 acquisition may start with the car off-centre. Reduce only the
+  # steering-angle slew during the first 0.8 s; keep the stock limits below.
+  max_drw_per_tick_deg *= float(np.clip(rate_scale, 0.0, 1.0))
 
   # --- rate limit ---
+  if limit_target_first:
+    # With an already active command, a shrinking acceleration envelope must
+    # not create an instantaneous angle jump. Converge toward the new envelope
+    # at the existing jerk/rate limit; never increase an existing excess.
+    target_rw = float(np.clip(target_rw, -rw_max, rw_max))
   cmd_rw = rate_limit(target_rw, last_rw, -max_drw_per_tick_deg, max_drw_per_tick_deg)
 
   # --- accel clip ---
-  cmd_rw = float(np.clip(cmd_rw, -rw_max, rw_max))
+  if not limit_target_first:
+    cmd_rw = float(np.clip(cmd_rw, -rw_max, rw_max))
 
   if not lat_active:
     cmd_rw = float(steering_sw_deg) / steer_ratio
@@ -149,8 +163,17 @@ class CarController(CarControllerBase):
     self.button_spam3 = 1
 
     self.apply_angle_last = 0
+    self.lx3_angle_active_last = False
+    self.lx3_angle_limited = False
+    self.lx3_engagement_s = 0.0
+    self.haptic_notifications = HapticNotifications()
+    self.traffic_haptics = TrafficHapticPreferences() if uses_lx3_authority(CP) else None
+    self.haptic_notifications_enabled = False
     self.lkas_max_torque = 0
     self.angle_max_torque = 250
+    self.manual_steering_ceiling = ManualSteeringCeiling(
+      resume_seconds=.2 if uses_lx3_authority(CP) else .5,
+      recovery_maximum=self.angle_max_torque if uses_lx3_authority(CP) else None)
     self.steering_pressed_prev = False
     self.recovering_from_override = False
     self.full_recovery_frames = 0
@@ -159,6 +182,13 @@ class CarController(CarControllerBase):
     self.override_release_frames = 0
     self.driver_torque_filtered = 0.0
     self.driver_torque_filtered_prev = 0.0
+    self.lx3_recovery_anchor = 0.0
+    self.lx3_recovery_elapsed = 0.0
+    self.lx3_recovery_active = False
+    self.lx3_recovery_duration = 0.0
+    self.lx3_pre_override_frames = 0
+    self.lx3_pre_override_counter = None
+    self.lx3_recovery_from_yield = False
 
     self.canfd_debug = 0
     self.MainMode_ACC_trigger = 0
@@ -169,6 +199,8 @@ class CarController(CarControllerBase):
     self.camera_scc_params = Params().get_int("HyundaiCameraSCC")
     self.is_ldws_car = Params().get_bool("IsLdwsCar")
     self.enable_corner_radar = 0
+    # Informational moving-target supplement only; no vehicle type is inferred.
+    self.lx3_surround_display = hyundaicanfd.LX3SurroundDisplay() if CP.carFingerprint == 'HYUNDAI_PALISADE_LX3_HEV' else None
 
     self.steerDeltaUpOrg = self.steerDeltaUp = self.steerDeltaUpLC = self.params.STEER_DELTA_UP
     self.steerDeltaDownOrg = self.steerDeltaDown = self.steerDeltaDownLC = self.params.STEER_DELTA_DOWN
@@ -207,6 +239,9 @@ class CarController(CarControllerBase):
         
       self.soft_hold_mode = 1 if params.get_int("AutoCruiseControl") > 1 else 2
       self.hapticFeedbackWhenSpeedCamera = int(params.get_int("HapticFeedbackWhenSpeedCamera"))
+      self.haptic_notifications_enabled = params.get_bool('C3xLiteHapticNotifications')
+      if uses_lx3_authority(self.CP):
+        self.haptic_notifications.configure_from_params(params, self.traffic_haptics.read()['TrafficHapticPulses'])
 
       self.button_spam1 = params.get_int("CruiseButtonTest1")
       self.button_spam2 = params.get_int("CruiseButtonTest2")
@@ -227,14 +262,48 @@ class CarController(CarControllerBase):
       self.params.STEER_DELTA_UP = self.steerDeltaUp
       self.params.STEER_DELTA_DOWN = self.steerDeltaDown
     
+    surround_objects = {}
+    if self.lx3_surround_display is not None and self.frame % 5 == 0:
+      surround_objects = self.lx3_surround_display.update(
+        getattr(CS, 'lx3_surround_context', None), now_nanos,
+        self.enable_corner_radar > 0 and CS.out.canValid and not CS.out.canTimeout,
+        model=getattr(CS, 'modelV2', None))
+
     angle_control = self.CP.flags & HyundaiFlags.ANGLE_CONTROL
+    lx3_guard = uses_lx3_authority(self.CP)
+    notification_vibrate = self.haptic_notifications.update(
+      hud_control.audibleAlert, frame=self.frame,
+      eligible=(lx3_guard and self.haptic_notifications_enabled and CS.out.canValid and not CS.out.canTimeout
+                and (CC.latActive or CC.longActive) and not (CS.out.leftBlinker or CS.out.rightBlinker)),
+    )
+    lat_active = CC.latActive
+    self.lx3_angle_limited = False
+    if lx3_guard and angle_control and self.manual_steering_ceiling.fading and CC.manualSteeringScale >= 1.0:
+      # Reacquire from the measured wheel angle after the manual handoff.
+      lat_active = False
+    if lx3_guard and lat_active and not self.lx3_angle_active_last:
+      bound = min(self.params.ANGLE_LIMITS.STEER_ANGLE_MAX,
+                  float(np.degrees(np.arctan(8.5 * self.CP.wheelbase / max(CS.out.vEgoRaw, 1.0) ** 2))) * self.CP.steerRatio)
+      # No previous actuation to preserve: wait until the *measured* wheel is
+      # inside the envelope. Do not snap to its edge when assistance starts.
+      margin = 0.5 if getattr(self, 'lx3_angle_waiting', False) else 0.0
+      self.lx3_angle_limited = abs(CS.out.steeringAngleDeg) > max(0.0, bound - margin)
+      lat_active = not self.lx3_angle_limited
+      self.apply_angle_last = CS.out.steeringAngleDeg
+    self.lx3_angle_waiting = self.lx3_angle_limited
+    if lx3_guard and angle_control and lat_active:
+      self.lx3_engagement_s = min(0.8, self.lx3_engagement_s + DT_CTRL)
+      engagement_rate_scale = 0.5 + 0.5 * self.lx3_engagement_s / 0.8
+    else:
+      self.lx3_engagement_s = 0.0
+      engagement_rate_scale = 1.0
 
     # steering torque
     new_torque = int(round(actuators.torque * self.params.STEER_MAX))
     apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.params)
 
     # >90 degree steering fault prevention
-    self.angle_limit_counter, apply_steer_req = common_fault_avoidance(abs(CS.out.steeringAngleDeg) >= MAX_ANGLE, CC.latActive,
+    self.angle_limit_counter, apply_steer_req = common_fault_avoidance(abs(CS.out.steeringAngleDeg) >= MAX_ANGLE, lat_active,
                                                                        self.angle_limit_counter, self.max_angle_frames,
                                                                        MAX_ANGLE_CONSECUTIVE_FRAMES)
 
@@ -246,17 +315,20 @@ class CarController(CarControllerBase):
       self.apply_angle_last,
       CS.out.vEgoRaw,
       CS.out.steeringAngleDeg,
-      CC.latActive,
+      lat_active,
       self.CP.wheelbase,
       self.CP.steerRatio,
       self.params.ANGLE_LIMITS.STEER_ANGLE_MAX,
       CS.modelV2,
+      limit_target_first=lx3_guard,
+      rate_scale=engagement_rate_scale,
     )
 
     
     if angle_control:
-      apply_steer_req = CC.latActive
+      apply_steer_req = lat_active
 
+    lx3_driver_recovery = lx3_guard and angle_control
     steering_pressed_rising = CS.out.steeringPressed and not self.steering_pressed_prev
     if steering_pressed_rising:
       if 0 < self.full_recovery_frames < int(5.0 / DT_CTRL):
@@ -266,24 +338,38 @@ class CarController(CarControllerBase):
 
     torque_threshold = max(self.params.STEER_THRESHOLD, 1.0)
     driver_torque_abs = abs(float(CS.out.steeringTorque))
-    if not CC.latActive:
-      self.driver_torque_filtered = driver_torque_abs
-      self.driver_torque_filtered_prev = driver_torque_abs
+    # Match stock Carrot's signed filtering on LX3: alternating sensor noise
+    # must cancel BEFORE taking the magnitude used for predictive yielding.
+    driver_torque_sample = float(CS.out.steeringTorque) if lx3_driver_recovery else driver_torque_abs
+    if not lat_active or (lx3_driver_recovery and not self.lx3_angle_active_last):
+      self.driver_torque_filtered = driver_torque_sample
+      self.driver_torque_filtered_prev = driver_torque_sample
     else:
       torque_filter_alpha = DT_CTRL / (DRIVER_TORQUE_FILTER_TAU + DT_CTRL)
       self.driver_torque_filtered_prev = self.driver_torque_filtered
-      self.driver_torque_filtered += torque_filter_alpha * (driver_torque_abs - self.driver_torque_filtered)
+      self.driver_torque_filtered += torque_filter_alpha * (driver_torque_sample - self.driver_torque_filtered)
 
-    driver_torque_rate = max(0.0, (self.driver_torque_filtered - self.driver_torque_filtered_prev) / DT_CTRL)
-    torque_ratio = self.driver_torque_filtered / torque_threshold
+    filtered_magnitude = abs(self.driver_torque_filtered)
+    previous_magnitude = abs(self.driver_torque_filtered_prev)
+    driver_torque_rate = max(0.0, (filtered_magnitude - previous_magnitude) / DT_CTRL)
+    torque_ratio = filtered_magnitude / torque_threshold
     predicted_torque_ratio = (
-      self.driver_torque_filtered + driver_torque_rate * PRE_OVERRIDE_PREDICTION_TIME
+      filtered_magnitude + driver_torque_rate * PRE_OVERRIDE_PREDICTION_TIME
     ) / torque_threshold
     pre_override_yield = float(np.interp(
       predicted_torque_ratio,
       [PRE_OVERRIDE_START_RATIO, 1.0],
       [0.0, 1.0],
-    )) if CC.latActive and not CS.out.steeringPressed else 0.0
+    )) if lat_active and not CS.out.steeringPressed else 0.0
+    if lx3_driver_recovery:
+      counter = (getattr(CS, 'mdps', None) or {}).get('COUNTER')
+      if not lat_active or driver_torque_abs <= PRE_OVERRIDE_START_RATIO*torque_threshold:
+        self.lx3_pre_override_frames = 0
+      elif counter is not None and counter != self.lx3_pre_override_counter:
+        self.lx3_pre_override_frames = min(4, self.lx3_pre_override_frames+1)
+      self.lx3_pre_override_counter = counter
+      if self.lx3_pre_override_frames < 4 or torque_ratio <= PRE_OVERRIDE_FILTERED_MIN_RATIO:
+        pre_override_yield = 0.0
     recovery_allowed = False
 
     if CS.out.steeringPressed:
@@ -291,14 +377,25 @@ class CarController(CarControllerBase):
       self.override_latched = True
       self.override_release_frames = 0
       torque_delta = -20.0
+      if lx3_driver_recovery:
+        self.lx3_recovery_from_yield = True
     elif pre_override_yield > 0.0:
       # Start handing off gently before steeringPressed flips to avoid a sharp torque drop.
       torque_delta = PRE_OVERRIDE_MAX_TORQUE_DELTA * pre_override_yield
+      if lx3_driver_recovery:
+        self.override_latched = self.lx3_recovery_from_yield = True
     elif self.lkas_max_torque >= self.angle_max_torque:
       # Once fully recovered, hold full authority until the next driver override.
       torque_delta = 0.0
+    elif lx3_driver_recovery and self.override_latched:
+      # Separate entry/release boundaries prevent a holding hand from repeatedly
+      # triggering yield and recovery. Steady light force does not block starts.
+      if driver_torque_abs <= LX3_DRIVER_RELEASE_RATIO*torque_threshold:
+        self.override_latched = False
+        recovery_allowed = True
+      else:
+        torque_delta = 0.0
     elif self.override_latched:
-      # Hold reduced authority until driver torque stays below 60% for 0.2 seconds.
       self.override_release_frames = self.override_release_frames + 1 if torque_ratio < 0.6 else 0
       if self.override_release_frames >= int(0.2 / DT_CTRL):
         self.override_latched = False
@@ -309,6 +406,8 @@ class CarController(CarControllerBase):
     else:
       recovery_allowed = True
 
+    if lx3_driver_recovery and not recovery_allowed:
+      self.lx3_recovery_active = False
     if recovery_allowed:
       # Use one-second model uncertainty to set the base torque recovery time.
       # Missing or invalid model data falls back to a moderate 1.5-second recovery.
@@ -326,8 +425,25 @@ class CarController(CarControllerBase):
       )))
       base_rate_up = (self.angle_max_torque - self.params.ANGLE_MIN_TORQUE) * DT_CTRL / recovery_time
 
-      # During recovery, taper the rate to zero. Only steeringPressed can reduce authority.
-      torque_delta = base_rate_up * float(np.interp(torque_ratio, [0.6, 0.8], [1.0, 0.0]))
+      if lx3_driver_recovery:
+        handback = self.lx3_recovery_from_yield or getattr(CC, 'manualSteeringResume', False)
+        if not self.lx3_recovery_active or (handback and self.lx3_recovery_duration > .2):
+          self.lx3_recovery_anchor = self.lkas_max_torque
+          self.lx3_recovery_elapsed = 0.0
+          self.lx3_recovery_active = True
+          self.lx3_recovery_duration = .2 if handback else recovery_time
+        # Initial engagement keeps the existing model-dependent ramp. Actual
+        # driver/manual handback uses the owner's 0.2s envelope, without the
+        # old taper that made 200 raw permanently prevent recovery.
+        if handback and driver_torque_abs > LX3_DRIVER_RELEASE_RATIO*torque_threshold:
+          torque_delta = 0.0
+        else:
+          self.lx3_recovery_elapsed += DT_CTRL
+          progress = min(1., self.lx3_recovery_elapsed/self.lx3_recovery_duration)
+          target = self.lx3_recovery_anchor + (self.angle_max_torque-self.lx3_recovery_anchor)*progress
+          torque_delta = max(0., target-self.lkas_max_torque)
+      else:
+        torque_delta = base_rate_up * float(np.interp(torque_ratio, [0.6, 0.8], [1.0, 0.0]))
     self.lkas_max_torque = float(np.clip(self.lkas_max_torque + torque_delta,
                                          self.params.ANGLE_MIN_TORQUE, self.angle_max_torque))
 
@@ -340,7 +456,14 @@ class CarController(CarControllerBase):
         self.full_recovery_frames = 0
         self.repeated_override_count = 0
 
-    if not CC.latActive:
+    steering_authority = self.lkas_max_torque
+    if lx3_guard and angle_control:
+      steering_authority = self.manual_steering_ceiling.update(
+        steering_authority, CC.manualSteeringScale, lat_active, resuming=getattr(CC, 'manualSteeringResume', False))
+      if self.manual_steering_ceiling.fading and round(steering_authority) < 1:
+        lat_active = False
+
+    if not lat_active:
       apply_torque = 0
       self.lkas_max_torque = 0
       self.recovering_from_override = False
@@ -348,18 +471,27 @@ class CarController(CarControllerBase):
       self.repeated_override_count = 0
       self.override_latched = False
       self.override_release_frames = 0
-      self.driver_torque_filtered = 0.0
-      self.driver_torque_filtered_prev = 0.0
+      self.driver_torque_filtered = driver_torque_sample if lx3_driver_recovery else 0.0
+      self.driver_torque_filtered_prev = self.driver_torque_filtered
+      self.lx3_recovery_active = False
+      self.lx3_recovery_elapsed = 0.0
+      self.lx3_pre_override_frames = 0
+      self.lx3_pre_override_counter = None
+      self.lx3_recovery_from_yield = False
 
-    self.steering_pressed_prev = CS.out.steeringPressed if CC.latActive else False
+    if not lat_active:
+      steering_authority = 0.0
+      self.lx3_engagement_s = 0.0
+    self.steering_pressed_prev = CS.out.steeringPressed if lat_active else False
 
-    if not CC.latActive:  # v22: carrot 원본만 — v15(LFA_ICON GRAY)와 v17(CC.enabled) 제거. 다중 가드가 ANGLE_CONTROL 모드에서 토크 송출 막던 문제 fix
+    if not lat_active:
         apply_torque = 0
         self.lkas_max_torque = 0
         apply_steer_req = False
         apply_angle = CS.out.steeringAngleDeg
     
     self.apply_angle_last = apply_angle
+    self.lx3_angle_active_last = lat_active
 
     # Hold torque with induced temporary fault when cutting the actuation bit
     torque_fault = CC.latActive and not apply_steer_req
@@ -375,14 +507,16 @@ class CarController(CarControllerBase):
     sys_warning, sys_state, left_lane_warning, right_lane_warning = process_hud_alert(CC.enabled, self.car_fingerprint,
                                                                                       hud_control)
 
-    active_speed_decel = hud_control.activeCarrot == 3 and self.activeCarrot != 3 # 3: Speed Decel
+    speed_decel_active = hud_control.activeCarrot == 3
+    active_speed_decel = speed_decel_active and self.activeCarrot != 3
     self.activeCarrot = hud_control.activeCarrot
-    if active_speed_decel and self.speedCameraHapticEndFrame < 0: # 과속카메라 감속시작      
-      self.speedCameraHapticEndFrame = self.frame + (8.0 / DT_CTRL)  #8초간 켜줌.
-    elif not active_speed_decel:
+    if active_speed_decel:
+      self.speedCameraHapticEndFrame = self.frame + int(8.0 / DT_CTRL)
+    elif not speed_decel_active:
       self.speedCameraHapticEndFrame = -1
 
-    if 0 <= self.speedCameraHapticEndFrame - self.frame < int(8.0 / DT_CTRL) and self.hapticFeedbackWhenSpeedCamera > 0:
+    # Include the entry frame, retain the timer between updates, and expire at8s.
+    if 0 < self.speedCameraHapticEndFrame - self.frame <= int(8.0 / DT_CTRL) and self.hapticFeedbackWhenSpeedCamera > 0:
       t = (self.frame - (self.speedCameraHapticEndFrame - int(8.0 / DT_CTRL))) * DT_CTRL
 
       for start, end in vibrate_intervals:
@@ -424,9 +558,9 @@ class CarController(CarControllerBase):
 
       # steering control
       if camera_scc:
-        can_sends.extend(hyundaicanfd.create_steering_messages_camera_scc(self.frame, self.packer, self.CP, self.CAN, CC, apply_steer_req, apply_torque, CS, apply_angle, self.lkas_max_torque, angle_control))
+        can_sends.extend(hyundaicanfd.create_steering_messages_camera_scc(self.frame, self.packer, self.CP, self.CAN, CC, apply_steer_req, apply_torque, CS, apply_angle, steering_authority, angle_control))
       else:
-        can_sends.extend(hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, CC.enabled, apply_steer_req, apply_torque, apply_angle, self.lkas_max_torque, angle_control))
+        can_sends.extend(hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, CC.enabled, apply_steer_req, apply_torque, apply_angle, steering_authority, angle_control))
 
       # prevent LFA from activating on HDA2 by sending "no lane lines detected" to ADAS ECU
       # v24: LX3_HEV(camera_scc_params==3, HDA2+camera_scc 동시)에서도 stock LFA suppress
@@ -451,14 +585,17 @@ class CarController(CarControllerBase):
         self.hyundai_jerk.check_carrot_cruise(CC, CS, hud_control, stopping, accel, actuators.aTarget)
 
         if True: #not camera_scc:
-          can_sends.extend(hyundaicanfd.create_ccnc_messages(self.CP, self.packer, self.CAN, self.frame, CC, CS, hud_control, apply_angle, left_lane_warning, right_lane_warning, self.enable_corner_radar, stopping, self.canfd_debug))
+          can_sends.extend(hyundaicanfd.create_ccnc_messages(self.CP, self.packer, self.CAN, self.frame, CC, CS, hud_control, apply_angle, left_lane_warning, right_lane_warning, self.enable_corner_radar, stopping, self.canfd_debug, notification_vibrate=notification_vibrate, surround_objects=surround_objects))
           if hda2:
             can_sends.extend(hyundaicanfd.create_adrv_messages(self.CP, self.packer, self.CAN, self.frame))
           else:
             can_sends.extend(hyundaicanfd.create_fca_warning_light(self.CP, self.packer, self.CAN, self.frame))
         if self.frame % 2 == 0:
           if self.CP.flags & HyundaiFlags.CAMERA_SCC.value:
-            scc2_msg = hyundaicanfd.create_acc_control_scc2(self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping, CC.cruiseControl.override,
+            longitudinal_enabled = CC.enabled
+            if uses_lx3_authority(self.CP):
+              longitudinal_enabled = longitudinal_enabled and bool(CC.lx3Authority.allowed & CC.lx3Authority.intent & 2)
+            scc2_msg = hyundaicanfd.create_acc_control_scc2(self.packer, self.CAN, longitudinal_enabled, self.accel_last, accel, stopping, CC.cruiseControl.override,
                                                              set_speed_in_units, hud_control, self.hyundai_jerk, CS)
             if scc2_msg is not None:  # scc_control may be None at startup/intermittently
               can_sends.append(scc2_msg)
@@ -524,8 +661,9 @@ class CarController(CarControllerBase):
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / self.params.STEER_MAX
-    new_actuators.torqueOutputCan = apply_torque
+    new_actuators.torqueOutputCan = steering_authority if angle_control else apply_torque
     new_actuators.steeringAngleDeg = float(apply_angle)
+    new_actuators.lx3AngleLimited = self.lx3_angle_limited
     new_actuators.accel = accel
 
     self.frame += 1
@@ -759,4 +897,3 @@ class HyundaiJerk:
         self.jerk_l = min(max(1.0, -self.jerk * 2.0), jerk_max_l)
         self.cb_upper = np.clip(0.9 + accel * 0.2, 0, 1.2)
         self.cb_lower = np.clip(0.8 + accel * 0.2, 0, 1.2)
-

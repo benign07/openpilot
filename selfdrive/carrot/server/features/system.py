@@ -1,6 +1,9 @@
+from ..services.setting_safety import serialize_settings_mutation
 import asyncio
 import os
 import subprocess
+import threading
+import time
 from typing import Any
 
 from aiohttp import web
@@ -9,7 +12,11 @@ from ..live_runtime.broker import RealtimeBroker
 from ..live_runtime.normalize import to_transport_safe
 from ..config import OFFROAD_ASSETS_DIR
 from ..services.device_info import get_calibration_status, get_device_network
-from ..services.params import HAS_PARAMS, Params, restore_param_values_validated
+from ..services.params import HAS_PARAMS, Params, restore_param_values_validated, driving_preferences, notification_preferences, cruise_button_preferences, response_preferences
+from openpilot.selfdrive.controls.lib.notification_preferences import KEY as BORDER_KEY
+from ..services.setting_safety import require_parked
+from ..services.params import traffic_haptic_preferences
+from openpilot.selfdrive.controls.lib.approach_comfort import DRIVING_PREFERENCES, CRUISE_BUTTON_PREFERENCES, RESPONSE_PREFERENCES
 from ..services.settings import get_settings_cached
 from ..services.time_sync import TIME_SYNC_DEBUG_DEFAULT, sync_system_time_from_browser
 
@@ -122,6 +129,94 @@ def _reject_if_engaged(request: web.Request) -> web.Response | None:
   return web.json_response({"ok": False, "error": "Disengage first"}, status=409)
 
 
+def _maintenance_offroad_precondition(sm, params, now: float | None = None) -> bool:
+  """Reject onroad/unknown requests before touching another IPC subscription."""
+  now = time.monotonic() if now is None else now
+  try:
+    age = now - sm.logMonoTime['deviceState'] / 1e9
+    if (not sm.alive['deviceState'] or not sm.valid['deviceState'] or not 0 <= age < 1.5 or
+        sm['deviceState'].started or not params.get_bool('IsOffroad') or params.get_bool('IsOnroad')):
+      return False
+    for name in ('carState', 'carControl', 'selfdriveState', 'controlsState'):
+      stamp = sm.logMonoTime.get(name, 0)
+      if stamp != 0 and not now - stamp / 1e9 >= 1.:
+        return False
+    return True
+  except (AttributeError, KeyError, TypeError, ValueError):
+    return False
+
+
+def _maintenance_offroad_safe(sm, params, panda=None, now: float | None = None,
+                              boot_now: float | None = None) -> bool:
+  """Offroad maintenance only; never a setting/installation permission."""
+  if not _maintenance_offroad_precondition(sm, params, now):
+    return False
+  try:
+    # pandad's C++ Event timestamps use CLOCK_BOOTTIME, unlike hardwared's
+    # Python deviceState timestamps. Never compare the two clock domains.
+    boot_now = time.clock_gettime(time.CLOCK_BOOTTIME) if boot_now is None else boot_now
+    if (panda is None or not panda['valid'] or not panda['alive'] or
+        not 0 <= boot_now - panda['stamp_ns'] / 1e9 < .5 or not panda['states']):
+      return False
+    for state in panda['states']:
+      if (state['panda_type'] == 'unknown' or state['ignition_line'] or
+          state['ignition_can'] or state['controls_allowed']):
+        return False
+    return True
+  except (AttributeError, KeyError, TypeError, ValueError):
+    return False
+
+
+_maintenance_panda_reader = None
+_maintenance_panda_lock = threading.Lock()
+
+
+def _read_maintenance_panda():
+  """One lazy, locked reader, polled only on offroad maintenance requests.
+
+  msgq does not reclaim a subscriber slot on close, so do not open a new
+  subscriber for each request. No polling thread or HUD contract is added.
+  """
+  global _maintenance_panda_reader
+  with _maintenance_panda_lock:
+    if _maintenance_panda_reader is None:
+      from cereal import messaging
+      _maintenance_panda_reader = messaging.SubMaster(['pandaStates'])
+    sm = _maintenance_panda_reader
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+      sm.update(100)
+      if sm.updated['pandaStates']:
+        return {'valid': bool(sm.valid['pandaStates']), 'alive': bool(sm.alive['pandaStates']),
+                'stamp_ns': int(sm.logMonoTime['pandaStates']),
+                'states': [{'panda_type': str(p.pandaType), 'ignition_line': bool(p.ignitionLine),
+                            'ignition_can': bool(p.ignitionCan), 'controls_allowed': bool(p.controlsAllowed)}
+                           for p in sm['pandaStates']]}
+    return None
+
+
+async def _require_maintenance_safe(request: web.Request) -> None:
+  try:
+    await require_parked(request)
+  except web.HTTPConflict:
+    broker = request.app.get('realtime_broker')
+    lock = request.app.get('realtime_broker_poll_lock')
+    if broker is not None and lock is not None:
+      try:
+        async with lock:
+          await asyncio.to_thread(broker.poll, 0)
+          offroad = _maintenance_offroad_precondition(broker.sm, broker.params)
+        if offroad:
+          panda = await asyncio.to_thread(_read_maintenance_panda)
+          async with lock:
+            await asyncio.to_thread(broker.poll, 0)
+            if _maintenance_offroad_safe(broker.sm, broker.params, panda):
+              return
+      except Exception:
+        pass
+    raise
+
+
 async def api_heartbeat_status(request: web.Request) -> web.Response:
   return web.json_response({"ok": True, "hb": request.app.get("hb_last")})
 
@@ -170,9 +265,7 @@ async def api_live_runtime(request: web.Request) -> web.Response:
 
 
 async def api_reboot(request: web.Request) -> web.Response:
-  blocked = _reject_if_engaged(request)
-  if blocked is not None:
-    return blocked
+  await _require_maintenance_safe(request)
   try:
     if HAS_PARAMS:
       Params().put_bool("DoReboot", True)
@@ -258,9 +351,7 @@ async def api_regulatory(request: web.Request) -> web.Response:
 
 
 async def api_poweroff(request: web.Request) -> web.Response:
-  blocked = _reject_if_engaged(request)
-  if blocked is not None:
-    return blocked
+  await _require_maintenance_safe(request)
   if not HAS_PARAMS:
     return web.json_response({"ok": False, "error": "params unavailable"}, status=500)
   try:
@@ -271,9 +362,7 @@ async def api_poweroff(request: web.Request) -> web.Response:
 
 
 async def api_recalibrate(request: web.Request) -> web.Response:
-  blocked = _reject_if_engaged(request)
-  if blocked is not None:
-    return blocked
+  await _require_maintenance_safe(request)
   if not HAS_PARAMS:
     return web.json_response({"ok": False, "error": "params unavailable"}, status=500)
   try:
@@ -308,6 +397,26 @@ async def api_set_default(request: web.Request) -> web.Response:
       for name, meta in by_name.items()
       if _is_carrot_default_reset_param(name, meta)
     }
+    virtual = {name:values.pop(name) for name in list(values) if name in DRIVING_PREFERENCES}
+    button_defaults = {name:values.pop(name) for name in list(values) if name in CRUISE_BUTTON_PREFERENCES}
+    response_defaults = {name:values.pop(name) for name in list(values) if name in RESPONSE_PREFERENCES}
+    border_default = values.pop(BORDER_KEY, None)
+    traffic_defaults = {name: values.pop(name) for name in traffic_haptic_preferences.DEFINITIONS if name in values}
+    # These optional control preferences have the same parked gate on reset
+    # as on individual changes. Reject before ANY native settings are reset.
+    if virtual or button_defaults or response_defaults:
+      await require_parked(request)
+    if virtual:
+      virtual = driving_preferences.reset_defaults()
+    if button_defaults:
+      virtual.update(cruise_button_preferences.reset_defaults())
+    if response_defaults:
+      virtual.update(response_preferences.reset_defaults())
+    if border_default is not None:
+      notification_preferences.set(border_default)
+      virtual[BORDER_KEY] = border_default
+    if traffic_defaults:
+      virtual.update(traffic_haptic_preferences.reset_defaults())
     restored = restore_param_values_validated(values)
     result = restored.get("result") or {}
     ok = int(result.get("fail_cnt") or 0) == 0
@@ -316,6 +425,7 @@ async def api_set_default(request: web.Request) -> web.Response:
       for entry in restored.get("preview", {}).get("entries", [])
       if entry.get("apply")
     }
+    applied_values.update(virtual)
     status = 200 if ok else 500
     return web.json_response({
       "ok": ok,
@@ -324,6 +434,8 @@ async def api_set_default(request: web.Request) -> web.Response:
       "values": applied_values,
       **restored,
     }, status=status)
+  except web.HTTPException:
+    raise
   except Exception as e:
     return web.json_response({"ok": False, "error": str(e)}, status=500)
 
@@ -337,5 +449,5 @@ def register(app: web.Application) -> None:
   app.router.add_post("/api/reboot", api_reboot)
   app.router.add_post("/api/poweroff", api_poweroff)
   app.router.add_post("/api/recalibrate", api_recalibrate)
-  app.router.add_post("/api/set_default", api_set_default)
+  app.router.add_post("/api/set_default", serialize_settings_mutation(api_set_default))
   app.router.add_post("/api/time_sync", api_time_sync)
